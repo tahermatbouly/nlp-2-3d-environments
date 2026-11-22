@@ -1,0 +1,13 @@
+# Extra packages for voice mode. The text chat does not need these.
+# Install PyTorch first for your hardware (CPU build is fine): https://pytorch.org/get-started/locally/
+
+cohere            # speech-to-text (hosted API, needs COHERE_API_KEY)
+silero-vad        # voice activity detection (end of utterance)
+torchaudio        # resampling 24 kHz -> 16 kHz
+numpy
+python-dotenv
+
+# Only for LOCAL text-to-speech. Skip both when TTS_REMOTE_URL is set
+# (the model then runs in colab/omnivoice_tts_server.ipynb instead):
+omnivoice         # k2-fsa/OmniVoice base model + inference code
+peft              # applies the Egyptian LoRA adapter

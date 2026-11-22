@@ -1,2 +1,15 @@
 .env
 .env
+
+# Runtime data: TTS cache, voice recordings, chat DB
+backend/data/
+
+# Never commit audio
+*.wav
+*.mp3
+*.flac
+*.ogg
+*.m4a
+*.opus
+*.pcm
+*.webm

@@ -54,6 +54,7 @@ from pathlib import Path
 
 from fastapi import WebSocket, WebSocketDisconnect
 
+from backend import config
 from backend.agent.graph import agent_graph, manager
 from backend.audio.audio_utils import (
     TARGET_SAMPLE_RATE,
@@ -65,7 +66,7 @@ from backend.audio.buffer import AudioBuffer
 from backend.audio.recorder import AnswerRecorder
 from backend.audio.vad import VoiceActivityDetector
 from backend.stt_plugin import CohereArabicSTT
-from backend.tts_plugin import VoiceTutTTS
+from backend.tts_plugin import OmniVoiceTTS
 
 
 logger = logging.getLogger("websocket")
@@ -162,7 +163,7 @@ def _write_cached_wav(path: Path, audio: bytes, sample_rate: int) -> None:
 
 
 async def _synthesize_and_store(
-    tts: VoiceTutTTS, path: Path, item_id: str, text: str
+    tts: OmniVoiceTTS, path: Path, item_id: str, text: str
 ) -> tuple[bytes, int]:
 
     logger.info("[TTS] Cache miss, generating | id=%s", item_id)
@@ -178,7 +179,7 @@ async def _synthesize_and_store(
 
 
 async def _get_or_synthesize(
-    tts: VoiceTutTTS, item_id: str, text: str
+    tts: OmniVoiceTTS, item_id: str, text: str
 ) -> tuple[bytes, int]:
 
     path = _cache_path(item_id, text, tts.speaker)
@@ -210,12 +211,15 @@ def _static_items(lang: str) -> list[tuple[str, str]]:
     return items
 
 
-async def _warm_cache(tts: VoiceTutTTS, lang: str) -> None:
+async def _warm_cache(tts: OmniVoiceTTS, lang: str) -> None:
     """
     Generate every static clip once, in the background, one at a time.
     The first connection does not wait for this: a clip that is not
     ready yet is simply generated on demand.
     """
+
+    if not config.TTS_WARM_CACHE:
+        return
 
     key = f"{tts.speaker}:{lang}"
 
@@ -312,7 +316,7 @@ def make_voice_endpoint(store, lock_for, build_reply):
         recorder = AnswerRecorder(session_id)
         vad = VoiceActivityDetector(min_silence_duration_ms=DEFAULT_SILENCE_MS)
         stt = CohereArabicSTT()
-        tts = VoiceTutTTS()
+        tts = OmniVoiceTTS()
 
         resampler = StreamResampler(
             source_rate=INPUT_SAMPLE_RATE,

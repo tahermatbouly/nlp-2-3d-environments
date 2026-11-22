@@ -70,6 +70,10 @@
   .icon:disabled { opacity: .45; cursor: not-allowed; }
   #send { background: var(--user); color: var(--user-text); }
   #send:disabled { opacity: .35; }
+  #wave.on { background: var(--accent); color: var(--bg); animation: pulse 1.6s infinite; }
+  @keyframes pulse { 0%, 100% { box-shadow: 0 0 0 0 rgba(193,95,60,.45); } 50% { box-shadow: 0 0 0 8px rgba(193,95,60,0); } }
+  #voiceStatus { display: none; margin: 0 16px 6px; font-size: 13px; color: var(--muted); text-align: center; }
+  #voiceStatus.show { display: block; }
   details.graph { margin-top: 8px; font-size: 13px; }
   details.graph pre { overflow-x: auto; direction: ltr; text-align: left; margin: 8px 0 0; }
 </style>
@@ -87,13 +91,15 @@
   <div id="log" aria-live="polite"></div>
   <div id="quick"></div>
 
+  <div id="voiceStatus" aria-live="polite"></div>
+
   <div id="composer">
     <textarea id="input" rows="1" dir="auto" placeholder="Describe your apartment…"></textarea>
-    <!-- Reserved for later: dictation and voice mode. -->
+    <!-- Dictation (mic) is still to come; the wave button is voice mode. -->
     <button class="icon" id="mic" disabled title="Dictation (coming soon)" aria-label="Dictation">
       <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><rect x="9" y="3" width="6" height="11" rx="3"/><path d="M5 11a7 7 0 0 0 14 0M12 18v3"/></svg>
     </button>
-    <button class="icon" id="wave" disabled title="Voice mode (coming soon)" aria-label="Voice mode">
+    <button class="icon" id="wave" title="Voice mode" aria-label="Voice mode">
       <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round"><path d="M4 10v4M8 6v12M12 3v18M16 7v10M20 10v4"/></svg>
     </button>
     <button class="icon" id="send" title="Send" aria-label="Send">
@@ -262,6 +268,209 @@ input.addEventListener("keydown", (e) => {
 });
 sendBtn.onclick = () => send();
 $("newChat").onclick = startSession;
+
+
+// ============================================================
+// Voice mode (wave button)
+// ============================================================
+// Talks to ws://.../sessions/{id}/voice. Sends the microphone as
+// PCM16 mono at 24 kHz, plays the agent's PCM16 clips, and tells the
+// server when playback has finished so it can open the mic again.
+
+const waveBtn = $("wave"), voiceStatus = $("voiceStatus");
+
+const WORKLET_SRC = `
+class PcmCapture extends AudioWorkletProcessor {
+  constructor() { super(); this.buf = new Int16Array(1920); this.n = 0; }   // 80 ms at 24 kHz
+  process(inputs) {
+    const ch = inputs[0] && inputs[0][0];
+    if (ch) {
+      for (let i = 0; i < ch.length; i++) {
+        const s = Math.max(-1, Math.min(1, ch[i]));
+        this.buf[this.n++] = s < 0 ? s * 0x8000 : s * 0x7fff;
+        if (this.n === this.buf.length) {
+          this.port.postMessage(this.buf.buffer.slice(0));
+          this.n = 0;
+        }
+      }
+    }
+    return true;
+  }
+}
+registerProcessor("pcm-capture", PcmCapture);`;
+
+let voice = null;   // the live voice session, or null
+
+function setVoiceStatus(text) {
+  voiceStatus.textContent = text || "";
+  voiceStatus.classList.toggle("show", !!text);
+}
+
+async function startVoice() {
+  if (voice || finished || !sessionId) return;
+
+  let stream, ctx;
+  try {
+    stream = await navigator.mediaDevices.getUserMedia({
+      audio: { channelCount: 1, echoCancellation: true, noiseSuppression: true },
+    });
+    ctx = new AudioContext({ sampleRate: 24000 });
+    await ctx.resume();   // browsers may start it suspended
+    const url = URL.createObjectURL(new Blob([WORKLET_SRC], { type: "application/javascript" }));
+    await ctx.audioWorklet.addModule(url);
+    URL.revokeObjectURL(url);
+  } catch (e) {
+    if (stream) stream.getTracks().forEach((t) => t.stop());
+    addBubble("assistant", "Could not start the microphone: " + e.message, "error");
+    return;
+  }
+
+  const proto = location.protocol === "https:" ? "wss" : "ws";
+  const ws = new WebSocket(`${proto}://${location.host}/sessions/${sessionId}/voice`);
+  ws.binaryType = "arraybuffer";
+
+  const v = {
+    ws, stream, ctx,
+    playEnd: 0,          // AudioContext time when everything queued has played
+    clipRate: 24000,
+    clipBytes: [],       // chunks of the clip currently being received
+    leftover: null,      // a stray odd byte between chunks
+    ackTimer: null,
+    closing: false,
+  };
+  voice = v;
+
+  const source = ctx.createMediaStreamSource(stream);
+  const worklet = new AudioWorkletNode(ctx, "pcm-capture");
+  worklet.port.onmessage = (e) => { if (ws.readyState === 1) ws.send(e.data); };
+  source.connect(worklet);   // not connected to the speakers: no echo of your own voice
+  v.worklet = worklet;
+
+  waveBtn.classList.add("on");
+  waveBtn.title = "Stop voice mode";
+  setVoiceStatus("Connecting…");
+
+  ws.onmessage = (event) => {
+    if (typeof event.data === "string") return onVoiceEvent(v, JSON.parse(event.data));
+    v.clipBytes.push(event.data);   // binary = a chunk of the current clip
+  };
+  ws.onclose = () => stopVoice(false);
+  ws.onerror = () => addBubble("assistant", "Voice connection failed.", "error");
+}
+
+function playClip(v) {
+  let total = 0;
+  for (const c of v.clipBytes) total += c.byteLength;
+  const bytes = new Uint8Array(total);
+  let off = 0;
+  for (const c of v.clipBytes) { bytes.set(new Uint8Array(c), off); off += c.byteLength; }
+  v.clipBytes = [];
+
+  const pcm = new Int16Array(bytes.buffer, 0, Math.floor(bytes.byteLength / 2));
+  if (!pcm.length) return;
+
+  const buffer = v.ctx.createBuffer(1, pcm.length, v.clipRate);
+  const out = buffer.getChannelData(0);
+  for (let i = 0; i < pcm.length; i++) out[i] = pcm[i] / 32768;
+
+  const src = v.ctx.createBufferSource();
+  src.buffer = buffer;
+  src.connect(v.ctx.destination);
+  const startAt = Math.max(v.ctx.currentTime + 0.05, v.playEnd);
+  src.start(startAt);
+  v.playEnd = startAt + buffer.duration;
+}
+
+function onVoiceEvent(v, msg) {
+  switch (msg.type) {
+    case "voice_ready":
+      setVoiceStatus("Listening…");
+      break;
+
+    case "turn":
+      setVoiceStatus("Assistant is speaking…");
+      break;
+
+    case "tts_start":
+      v.clipRate = msg.sample_rate || 24000;
+      v.clipBytes = [];
+      break;
+
+    case "tts_end":
+      playClip(v);
+      break;
+
+    case "turn_playback_end": {
+      // Every clip of the turn has been received; confirm once it has played.
+      clearTimeout(v.ackTimer);
+      const wait = Math.max(0, v.playEnd - v.ctx.currentTime) * 1000 + 150;
+      v.ackTimer = setTimeout(() => {
+        if (v.ws.readyState === 1) v.ws.send(JSON.stringify({ type: "playback_done" }));
+        setVoiceStatus("Listening…");
+      }, wait);
+      break;
+    }
+
+    case "speech_started":
+      setVoiceStatus("Hearing you…");
+      break;
+
+    case "speech_ended":
+      setVoiceStatus("Transcribing…");
+      break;
+
+    case "transcript":
+      if (msg.text) addBubble("user", msg.text);
+      setVoiceStatus("Thinking…");
+      setTyping(true);
+      break;
+
+    case "assistant":
+      setTyping(false);
+      addBubble("assistant", msg.text);
+      renderQuick(msg.quick_replies);
+      renderDone(msg);
+      break;
+
+    case "conversation_complete":
+      renderDone({ done: true, room_graph: msg.room_graph });
+      break;
+
+    case "voice_ended":
+      v.closing = true;
+      break;
+
+    case "error":
+      setTyping(false);
+      addBubble("assistant", `Voice ${msg.stage || "error"}: ${msg.message}`, "error");
+      setVoiceStatus("Listening…");
+      break;
+  }
+}
+
+function stopVoice(notifyServer = true) {
+  const v = voice;
+  if (!v) return;
+  voice = null;
+
+  clearTimeout(v.ackTimer);
+  setTyping(false);
+
+  try { if (notifyServer && v.ws.readyState === 1) v.ws.send(JSON.stringify({ type: "end" })); } catch (_) {}
+  try { v.ws.close(); } catch (_) {}
+  try { v.worklet.disconnect(); } catch (_) {}
+  v.stream.getTracks().forEach((t) => t.stop());
+  // Let a goodbye line that is still playing finish before closing the audio.
+  const tail = Math.max(0, v.playEnd - v.ctx.currentTime) * 1000;
+  setTimeout(() => v.ctx.close().catch(() => {}), tail + 200);
+
+  waveBtn.classList.remove("on");
+  waveBtn.title = "Voice mode";
+  setVoiceStatus("");
+}
+
+waveBtn.onclick = () => (voice ? stopVoice() : startVoice());
+$("newChat").addEventListener("click", () => stopVoice());
 
 sessionId ? restoreSession() : startSession();
 </script>

@@ -1,0 +1,2558 @@
+diff --git a/backend/audio/recorder.py b/backend/audio/recorder.py
+index ac0996c6..dfac0bad 100644
+--- a/backend/audio/recorder.py
++++ b/backend/audio/recorder.py
+@@ -4,7 +4,8 @@ import wave
+ from pathlib import Path
+ 
+ 
+-RECORDINGS_DIR = Path("Backend/data/recordings")
++# Anchored to backend/data so it does not depend on where the server is started.
++RECORDINGS_DIR = Path(__file__).resolve().parents[1] / "data" / "recordings"
+ 
+ 
+ def _write_wav(
+diff --git a/backend/config.py b/backend/config.py
+index f24e0a5d..8db99a2f 100644
+--- a/backend/config.py
++++ b/backend/config.py
+@@ -74,10 +74,59 @@ CHAT_DB_PATH.parent.mkdir(parents=True, exist_ok=True)
+ 
+ 
+ # ============================================================
+-# Speech (not used yet)
++# Speech (voice mode)
+ # ============================================================
+-# Left optional on purpose: the text chat runs without them. When
+-# voice is added, turn these into _require(...) for the models
+-# you pick.
+-
+-COHERE_API_KEY = os.getenv("COHERE_API_KEY", "")
+\ No newline at end of file
++# Voice mode is optional: the text chat runs without any of this.
++
++# --- STT: Cohere (hosted API, needs COHERE_API_KEY) ---------
++
++COHERE_API_KEY = os.getenv("COHERE_API_KEY", "")
++COHERE_STT_MODEL = os.getenv("COHERE_STT_MODEL", "cohere-transcribe-arabic-07-2026")
++
++# ISO-639-1 code of the spoken language, sent to Cohere with each clip.
++COHERE_STT_LANGUAGE = os.getenv("COHERE_STT_LANGUAGE", "ar")
++
++# --- TTS: OmniVoice + the Egyptian (Masri) LoRA, runs locally ---
++
++# Base model and the fine-tuned adapter. The adapter is downloaded
++# from Hugging Face on first use (about 108 MB) and cached.
++TTS_BASE_MODEL = os.getenv("TTS_BASE_MODEL", "k2-fsa/OmniVoice")
++TTS_ADAPTER = os.getenv("TTS_ADAPTER", "taherelmatbouly/omnivoice-masri-100h-lora")
++
++# --- TTS on a remote GPU (Google Colab through a Cloudflare tunnel) ---
++# When TTS_REMOTE_URL is set, this machine does NOT load OmniVoice at all:
++# every clip is requested from colab/omnivoice_tts_server.ipynb, which
++# holds the model, the adapter and the reference voice. The settings
++# below (TTS_ADAPTER, TTS_REF_*, TTS_NUM_STEP, ...) are then configured
++# in the notebook instead.
++TTS_REMOTE_URL = os.getenv("TTS_REMOTE_URL", "").strip().rstrip("/")
++TTS_REMOTE_TOKEN = os.getenv("TTS_REMOTE_TOKEN", "").strip()
++TTS_REMOTE_TIMEOUT = float(os.getenv("TTS_REMOTE_TIMEOUT", "60"))
++
++# One fixed reference voice keeps every clip (and the on-disk cache)
++# sounding like the same speaker. Use a clean 3-10 second Egyptian
++# Arabic clip and its exact transcript. Without a reference the model
++# picks a random voice for each clip.
++TTS_REF_AUDIO = os.getenv("TTS_REF_AUDIO", "")
++TTS_REF_TEXT = os.getenv("TTS_REF_TEXT", "")
++
++# "auto" = cuda if available, otherwise cpu. Or set "cpu" / "cuda:0".
++TTS_DEVICE = os.getenv("TTS_DEVICE", "auto")
++
++# Diffusion steps per clip: the main speed/quality knob. 32 is the
++# OmniVoice default; 16 is about twice as fast and is the safer
++# starting point on CPU.
++TTS_NUM_STEP = int(os.getenv("TTS_NUM_STEP", "16"))
++
++# Speaking speed (1.0 = normal) and an optional language hint, for
++# example "arz" for Egyptian Arabic. Empty = language-agnostic.
++TTS_SPEED = float(os.getenv("TTS_SPEED", "1.0"))
++TTS_LANGUAGE = os.getenv("TTS_LANGUAGE", "").strip() or None
++
++# Load the TTS model in the background when the server starts, so the
++# first voice session does not wait for it.
++TTS_PRELOAD = os.getenv("TTS_PRELOAD", "1") == "1"
++
++# Pre-generate every fixed question/message clip once, in the
++# background, and keep them on disk. Strongly recommended on CPU.
++TTS_WARM_CACHE = os.getenv("TTS_WARM_CACHE", "1") == "1"
+diff --git a/backend/main.py b/backend/main.py
+index 789e4b7f..2bb50a77 100644
+--- a/backend/main.py
++++ b/backend/main.py
+@@ -1,22 +1,24 @@
+ """
+ Text chat API for the floor plan agent.
+ 
+-Put this file at  Backend/api/app.py
+-      store.py at Backend/api/store.py
+-      chat.html at Backend/static/chat.html
+-
+-Run:  uvicorn Backend.api.app:app --reload
++Run (from the repo root):  uvicorn backend.main:app --reload
+ Open: http://localhost:8000
+ 
+-Voice (dictation, read aloud, voice mode) is not here yet. When the
+-speech models are chosen, they plug in as extra endpoints that end in
+-the same place: set state["transcript"] and call agent_graph.
++Voice mode is a WebSocket on the same chat session:
++
++    ws://localhost:8000/sessions/{session_id}/voice
++
++It uses Cohere for speech-to-text and OmniVoice (Egyptian LoRA) for
++text-to-speech, and ends in the same place as typing: set
++state["transcript"] and call agent_graph. If the voice dependencies are
++not installed, the text chat still works and the voice route is skipped.
+ """
+ 
+ import asyncio
+ import logging
+ import os
+ from collections import defaultdict
++from contextlib import asynccontextmanager
+ from pathlib import Path
+ from typing import Literal
+ 
+@@ -24,15 +26,45 @@ from fastapi import FastAPI, HTTPException
+ from fastapi.responses import FileResponse
+ from pydantic import BaseModel, Field
+ 
++from backend import config
+ from backend.agent.graph import agent_graph, manager
+ from backend.agent.state import new_state
+ from backend.store import SessionStore
+ 
+ logger = logging.getLogger("chat")
+ 
++# Voice mode needs extra packages (torch, silero-vad, omnivoice, ...).
++# Import them once here so a missing package disables voice, not the app.
++try:
++    from backend.websocket.handler import make_voice_endpoint
++
++    VOICE_ENABLED = True
++except ImportError as exc:
++    make_voice_endpoint = None
++    VOICE_ENABLED = False
++    logger.warning("Voice mode disabled (missing dependency): %s", exc)
++
+ CHAT_PAGE = Path(__file__).resolve().parents[1] / "frontend" / "index.html"
+ 
+-app = FastAPI(title="Floor plan assistant")
++
++@asynccontextmanager
++async def lifespan(_app: FastAPI):
++    """Warm the TTS model in the background so the first voice session is fast."""
++
++    preload_task = None
++
++    if VOICE_ENABLED and config.TTS_PRELOAD:
++        from backend import tts_plugin
++
++        preload_task = asyncio.create_task(tts_plugin.preload())
++
++    yield
++
++    if preload_task is not None and not preload_task.done():
++        preload_task.cancel()
++
++
++app = FastAPI(title="Floor plan assistant", lifespan=lifespan)
+ store = SessionStore(os.getenv("CHAT_DB_PATH", "chat.db"))
+ 
+ # One turn at a time per chat: a double-click or two tabs must not
+@@ -225,4 +257,17 @@ async def send_message(session_id: str, body: SendMessage):
+         reply = build_reply(new)
+         _store_reply(session_id, reply)
+ 
+-    return reply
+\ No newline at end of file
++    return reply
++
++
++# ============================================================
++# Voice mode
++# ============================================================
++# Same lock as the text endpoint, so a typed message and a spoken one
++# can never run two graph calls on the same state.
++
++if VOICE_ENABLED:
++    app.add_api_websocket_route(
++        "/sessions/{session_id}/voice",
++        make_voice_endpoint(store, lambda sid: _locks[sid], build_reply),
++    )
+diff --git a/backend/requirements-voice.txt b/backend/requirements-voice.txt
+new file mode 100644
+index 00000000..cff49dd7
+--- /dev/null
++++ b/backend/requirements-voice.txt
+@@ -0,0 +1,13 @@
++# Extra packages for voice mode. The text chat does not need these.
++# Install PyTorch first for your hardware (CPU build is fine): https://pytorch.org/get-started/locally/
++
++cohere            # speech-to-text (hosted API, needs COHERE_API_KEY)
++silero-vad        # voice activity detection (end of utterance)
++torchaudio        # resampling 24 kHz -> 16 kHz
++numpy
++python-dotenv
++
++# Only for LOCAL text-to-speech. Skip both when TTS_REMOTE_URL is set
++# (the model then runs in colab/omnivoice_tts_server.ipynb instead):
++omnivoice         # k2-fsa/OmniVoice base model + inference code
++peft              # applies the Egyptian LoRA adapter
+diff --git a/backend/stt_plugin.py b/backend/stt_plugin.py
+index e69de29b..92f94fd2 100644
+--- a/backend/stt_plugin.py
++++ b/backend/stt_plugin.py
+@@ -0,0 +1,100 @@
++"""
++Speech-to-text for voice mode: Cohere's Arabic transcription model.
++
++Used by backend/websocket/handler.py as:
++
++    stt = CohereArabicSTT()
++    text = await stt.transcribe(audio_bytes=pcm16_bytes, sample_rate=16000)
++
++The handler hands over one finished utterance (PCM16 mono, 16 kHz, cut
++by the VAD). Cohere's API takes an audio file, so the PCM is wrapped in
++an in-memory WAV and uploaded. The call is blocking, so it runs in a
++worker thread to keep the WebSocket loop responsive.
++
++Needs COHERE_API_KEY (see backend/config.py).
++"""
++
++import asyncio
++import io
++import logging
++import wave
++
++from backend import config
++
++logger = logging.getLogger("stt")
++
++# Anything shorter than this is a click or a cough, not an answer.
++MIN_UTTERANCE_SECONDS = 0.25
++
++_client = None
++
++
++def _get_client():
++    """One shared Cohere client for every connection."""
++
++    global _client
++
++    if _client is None:
++
++        if not config.COHERE_API_KEY:
++            raise RuntimeError(
++                "COHERE_API_KEY is not set. Add it to the .env file to use voice mode."
++            )
++
++        import cohere
++
++        _client = cohere.ClientV2(api_key=config.COHERE_API_KEY)
++
++    return _client
++
++
++def _pcm16_to_wav(audio_bytes: bytes, sample_rate: int) -> bytes:
++
++    buffer = io.BytesIO()
++
++    with wave.open(buffer, "wb") as wav_file:
++        wav_file.setnchannels(1)
++        wav_file.setsampwidth(2)
++        wav_file.setframerate(sample_rate)
++        wav_file.writeframes(audio_bytes)
++
++    return buffer.getvalue()
++
++
++class CohereArabicSTT:
++
++    def __init__(
++        self,
++        model: str | None = None,
++        language: str | None = None,
++    ):
++        self.model = model or config.COHERE_STT_MODEL
++        self.language = language or config.COHERE_STT_LANGUAGE
++
++    def _transcribe_blocking(self, wav_bytes: bytes) -> str:
++
++        response = _get_client().audio.transcriptions.create(
++            model=self.model,
++            language=self.language,
++            file=("utterance.wav", wav_bytes, "audio/wav"),
++        )
++
++        return (response.text or "").strip()
++
++    async def transcribe(self, audio_bytes: bytes, sample_rate: int = 16000) -> str:
++        """PCM16 mono audio in, transcript out ("" if nothing was heard)."""
++
++        if not audio_bytes:
++            return ""
++
++        seconds = len(audio_bytes) / (sample_rate * 2)
++
++        if seconds < MIN_UTTERANCE_SECONDS:
++            logger.info("[STT] Skipping a %.2fs clip (too short)", seconds)
++            return ""
++
++        wav_bytes = _pcm16_to_wav(audio_bytes, sample_rate)
++
++        logger.info("[STT] Transcribing %.1fs of audio | model=%s", seconds, self.model)
++
++        return await asyncio.to_thread(self._transcribe_blocking, wav_bytes)
+diff --git a/backend/tests/conftest.py b/backend/tests/conftest.py
+new file mode 100644
+index 00000000..52d1de1b
+--- /dev/null
++++ b/backend/tests/conftest.py
+@@ -0,0 +1,19 @@
++"""
++Shared test setup. When PyTorch is not installed (CI, a laptop without
++torch), a tiny stand-in lets the offline tests run. With real torch
++installed, nothing is replaced.
++"""
++
++import contextlib
++import sys
++import types
++
++try:
++    import torch  # noqa: F401
++except ImportError:
++    _torch = types.ModuleType("torch")
++    _torch.inference_mode = contextlib.nullcontext
++    _torch.float16 = "float16"
++    _torch.float32 = "float32"
++    _torch.cuda = types.SimpleNamespace(is_available=lambda: False)
++    sys.modules["torch"] = _torch
+diff --git a/backend/tests/test_colab_notebook.py b/backend/tests/test_colab_notebook.py
+new file mode 100644
+index 00000000..6fbb13ec
+--- /dev/null
++++ b/backend/tests/test_colab_notebook.py
+@@ -0,0 +1,49 @@
++"""
++Guards for colab/omnivoice_tts_server.ipynb.
++
++The notebook carries its own copy of the server (written to api.py with
++%%writefile, so it runs without cloning anything). The tests use
++colab/tts_server.py, so these checks make sure the two never drift apart
++and that every notebook cell is valid Python.
++"""
++
++import json
++from pathlib import Path
++
++ROOT = Path(__file__).resolve().parents[2]
++NOTEBOOK = ROOT / "colab" / "omnivoice_tts_server.ipynb"
++SERVER = ROOT / "colab" / "tts_server.py"
++
++
++def _code_cells():
++    nb = json.loads(NOTEBOOK.read_text(encoding="utf-8"))
++    return ["".join(c["source"]) for c in nb["cells"] if c["cell_type"] == "code"]
++
++
++def test_notebook_embeds_exactly_the_tested_server():
++    embedded = [c for c in _code_cells() if c.startswith("%%writefile api.py\n")]
++
++    assert len(embedded) == 1
++
++    body = embedded[0].split("\n", 1)[1]
++
++    assert body.rstrip("\n") == SERVER.read_text(encoding="utf-8").rstrip("\n"), (
++        "colab/tts_server.py changed but the notebook was not regenerated"
++    )
++
++
++def test_every_notebook_cell_is_valid_python():
++    for i, source in enumerate(_code_cells()):
++        if source.startswith("%%writefile"):
++            source = source.split("\n", 1)[1]
++
++        plain = "\n".join(l for l in source.split("\n") if not l.startswith("!"))
++
++        compile(plain, f"notebook code cell {i}", "exec")
++
++
++def test_notebook_starts_the_embedded_api_module():
++    start_cells = [c for c in _code_cells() if "uvicorn" in c and "Popen" in c]
++
++    assert len(start_cells) == 1
++    assert '"api:app"' in start_cells[0]
+diff --git a/backend/tests/test_remote_tts.py b/backend/tests/test_remote_tts.py
+new file mode 100644
+index 00000000..d4d5190b
+--- /dev/null
++++ b/backend/tests/test_remote_tts.py
+@@ -0,0 +1,159 @@
++"""
++End-to-end test of remote TTS: the REAL colab/tts_server.py runs on a
++local port and the REAL backend/tts_plugin.py talks to it over HTTP.
++Only the model is fake (no GPU, no downloads), so this checks auth,
++the wire format, the voice id and the error messages.
++
++Run from the repo root:  python -m pytest backend/tests/test_remote_tts.py
++"""
++
++import asyncio
++import importlib.util
++import json
++import os
++import socket
++import sys
++import threading
++import time
++import types
++import urllib.error
++import urllib.request
++from pathlib import Path
++
++import numpy as np
++import pytest
++
++TOKEN = "test-secret-token"
++
++os.environ.setdefault("GROQ_API_KEY", "test")
++os.environ["TTS_TOKEN"] = TOKEN
++
++# ---- stand-in for omnivoice (torch is handled in conftest.py) ----
++
++
++class _FakeModel:
++    sampling_rate = 24000
++
++    def eval(self):
++        return self
++
++    def create_voice_clone_prompt(self, ref_audio, ref_text=None):
++        return "PROMPT"
++
++    def generate(self, **kwargs):
++        self.last_kwargs = kwargs
++        return [np.array([0.0, 0.5, -0.5, 2.0], dtype=np.float32)]
++
++
++class _FakeOmniVoice:
++    @classmethod
++    def from_pretrained(cls, *args, **kwargs):
++        return _FakeModel()
++
++
++_omnivoice = types.ModuleType("omnivoice")
++_omnivoice.OmniVoice = _FakeOmniVoice
++_utils = types.ModuleType("omnivoice.utils")
++_lora = types.ModuleType("omnivoice.utils.lora")
++_lora.load_lora_adapter = lambda model, adapter, merge=True: model
++sys.modules.update(
++    {"omnivoice": _omnivoice, "omnivoice.utils": _utils, "omnivoice.utils.lora": _lora}
++)
++
++from backend import config, tts_plugin  # noqa: E402
++
++_SERVER_FILE = Path(__file__).resolve().parents[2] / "colab" / "tts_server.py"
++_spec = importlib.util.spec_from_file_location("tts_server_under_test", _SERVER_FILE)
++tts_server = importlib.util.module_from_spec(_spec)
++_spec.loader.exec_module(tts_server)
++
++
++@pytest.fixture(scope="module")
++def server_url():
++    import uvicorn
++
++    with socket.socket() as s:
++        s.bind(("127.0.0.1", 0))
++        port = s.getsockname()[1]
++
++    server = uvicorn.Server(
++        uvicorn.Config(tts_server.app, host="127.0.0.1", port=port, log_level="warning")
++    )
++    thread = threading.Thread(target=server.run, daemon=True)
++    thread.start()
++
++    url = f"http://127.0.0.1:{port}"
++
++    for _ in range(100):  # wait for the fake model to "load"
++        try:
++            with urllib.request.urlopen(url + "/health", timeout=1) as r:
++                if json.loads(r.read())["loaded"]:
++                    break
++        except Exception:
++            pass
++        time.sleep(0.1)
++    else:
++        pytest.fail("test server never became ready")
++
++    yield url
++
++    server.should_exit = True
++    thread.join(timeout=5)
++
++
++@pytest.fixture
++def remote(monkeypatch, server_url):
++    monkeypatch.setattr(config, "TTS_REMOTE_URL", server_url)
++    monkeypatch.setattr(config, "TTS_REMOTE_TOKEN", TOKEN)
++    monkeypatch.setattr(tts_plugin, "_remote_speaker", None)
++
++
++def test_server_rejects_missing_and_wrong_tokens(server_url):
++    for headers in ({}, {"Authorization": "Bearer nope"}):
++        request = urllib.request.Request(server_url + "/info", headers=headers)
++        with pytest.raises(urllib.error.HTTPError) as exc:
++            urllib.request.urlopen(request)
++        assert exc.value.code == 401
++
++
++def test_health_needs_no_token(server_url):
++    with urllib.request.urlopen(server_url + "/health") as r:
++        health = json.loads(r.read())
++    assert health["loaded"] is True and health["error"] is None
++
++
++def test_plugin_gets_audio_and_voice_id_from_the_server(remote):
++    tts = tts_plugin.OmniVoiceTTS()
++
++    assert tts.speaker == tts_server._state["speaker"]
++    assert tts.speaker.startswith("omnivoice-masri-")
++
++    pcm, rate = asyncio.run(tts.synthesize("أهلاً بيك"))
++
++    assert rate == 24000
++    assert list(np.frombuffer(pcm, dtype="<i2")) == [0, 16383, -16383, 32767]
++
++
++def test_empty_text_never_hits_the_network(remote):
++    assert asyncio.run(tts_plugin.OmniVoiceTTS().synthesize("  ")) == (b"", 0)
++
++
++def test_wrong_token_gives_a_clear_error(remote, monkeypatch):
++    monkeypatch.setattr(config, "TTS_REMOTE_TOKEN", "wrong")
++
++    with pytest.raises(RuntimeError, match="wrong TTS_REMOTE_TOKEN"):
++        asyncio.run(tts_plugin.OmniVoiceTTS().synthesize("مرحبا"))
++
++
++def test_unreachable_server_is_reported_and_never_cached_as_a_voice(monkeypatch):
++    monkeypatch.setattr(config, "TTS_REMOTE_URL", "http://127.0.0.1:1")
++    monkeypatch.setattr(config, "TTS_REMOTE_TOKEN", TOKEN)
++    monkeypatch.setattr(tts_plugin, "_remote_speaker", None)
++
++    tts = tts_plugin.OmniVoiceTTS()
++
++    assert tts.speaker == "omnivoice-remote-unknown"
++    assert tts_plugin._remote_speaker is None
++
++    with pytest.raises(RuntimeError, match="Cannot reach the TTS server"):
++        asyncio.run(tts.synthesize("مرحبا"))
+diff --git a/backend/tests/test_voice_e2e.py b/backend/tests/test_voice_e2e.py
+new file mode 100644
+index 00000000..856e8ef2
+--- /dev/null
++++ b/backend/tests/test_voice_e2e.py
+@@ -0,0 +1,396 @@
++"""
++End-to-end check of the whole backend: TEXT chat and VOICE mode.
++
++What is REAL: backend/main.py, the FastAPI routes, the voice WebSocket
++handler, the LangGraph agent and its state machine, the SQLite store,
++stt_plugin.py, tts_plugin.py (in remote mode) and colab/tts_server.py.
++
++What is FAKED (so no GPU, torch, network or API keys are needed):
++the OmniVoice model, Cohere's API, the Groq LLM call, and the voice
++activity detector / resampler (swapped for tiny numpy versions that
++only need loud-vs-quiet audio).
++
++Run from the repo root:  python -m pytest backend/tests/test_voice_e2e.py -s
++"""
++
++import importlib.util
++import json
++import os
++import socket
++import sys
++import tempfile
++import threading
++import time
++import types
++import urllib.request
++from unittest import mock
++from pathlib import Path
++
++import numpy as np
++import pytest
++
++ROOT = Path(__file__).resolve().parents[2]
++TOKEN = "e2e-token"
++
++# ---------------- environment (before any backend import) ----------------
++
++_tmp = tempfile.mkdtemp()
++os.environ.update(
++    GROQ_API_KEY="test",
++    COHERE_API_KEY="test",
++    CHAT_DB_PATH=str(Path(_tmp) / "chat.db"),
++    TTS_TOKEN=TOKEN,
++    TTS_PRELOAD="1",
++)
++
++# ---------------- fakes (only active while this file's tests run) ----------------
++
++class FakeVAD:
++    """Loud frames = speech. Ends after ~0.4 s of quiet. Same interface as the Silero wrapper."""
++
++    def __init__(self, **kwargs):
++        self.reset()
++
++    def reset(self):
++        self.active, self.quiet = False, 0
++
++    def process(self, chunk: bytes):
++        samples = np.frombuffer(chunk, dtype="<i2").astype(np.float32) / 32768
++        events = []
++        for i in range(0, len(samples) - 511, 512):
++            loud = float(np.sqrt(np.mean(samples[i : i + 512] ** 2))) > 0.05
++            if loud:
++                self.quiet = 0
++                if not self.active:
++                    self.active = True
++                    events.append("speech_start")
++            elif self.active:
++                self.quiet += 1
++                if self.quiet >= 12:
++                    self.active = False
++                    events.append("speech_end")
++        return events
++
++
++class FakeResampler:
++    def __init__(self, source_rate, target_rate=16000, **kw):
++        self.step = source_rate / target_rate
++
++    def process(self, audio):
++        idx = np.arange(0, len(audio), self.step).astype(int)
++        return audio[idx[idx < len(audio)]]
++
++
++def _f32_to_pcm16(a):
++    return (np.clip(a, -1, 1) * 32767).astype("<i2").tobytes()
++
++
++class _FakeModel:
++    sampling_rate = 24000
++
++    def eval(self):
++        return self
++
++    def create_voice_clone_prompt(self, **kw):
++        return "PROMPT"
++
++    def generate(self, **kw):
++        # 0.5 s tone so the client really receives playable audio
++        t = np.arange(12000) / 24000
++        return [(0.3 * np.sin(2 * np.pi * 220 * t)).astype(np.float32)]
++
++
++def _fake_modules() -> dict:
++    vad = types.ModuleType("backend.audio.vad")
++    vad.VoiceActivityDetector = FakeVAD
++
++    utils = types.ModuleType("backend.audio.audio_utils")
++    utils.TARGET_SAMPLE_RATE = 16000
++    utils.pcm16_to_float32 = lambda b: np.frombuffer(b, dtype="<i2").astype(np.float32) / 32768
++    utils.float32_to_pcm16 = _f32_to_pcm16
++    utils.StreamResampler = FakeResampler
++
++    omni = types.ModuleType("omnivoice")
++    omni.OmniVoice = type(
++        "OmniVoice", (), {"from_pretrained": classmethod(lambda c, *a, **k: _FakeModel())}
++    )
++    omni_utils = types.ModuleType("omnivoice.utils")
++    omni_lora = types.ModuleType("omnivoice.utils.lora")
++    omni_lora.load_lora_adapter = lambda m, a, merge=True: m
++
++    return {
++        "backend.audio.vad": vad,
++        "backend.audio.audio_utils": utils,
++        "omnivoice": omni,
++        "omnivoice.utils": omni_utils,
++        "omnivoice.utils.lora": omni_lora,
++    }
++
++
++@pytest.fixture(scope="module", autouse=True)
++def fake_modules():
++    """Fakes live in sys.modules only for this file; everything is restored afterwards."""
++    with mock.patch.dict(sys.modules, _fake_modules()):
++        yield
++
++
++# ---------------- the real backend ----------------
++
++from fastapi.testclient import TestClient  # noqa: E402
++
++from backend import config, stt_plugin, tts_plugin  # noqa: E402
++from backend.agent import graph as graph_module  # noqa: E402
++
++
++async def _fake_process_turn(**kwargs):
++    """Stands in for the Groq call: answers the property-type question, nothing else."""
++    ids = [s["id"] for s in kwargs["current_slots"]]
++    if "property_type" in ids:
++        return {"kind": "answer", "updates": {"property_type": "apartment"}, "use_default_for": []}
++    return {"kind": "none"}
++
++
++graph_module.process_turn = _fake_process_turn
++
++_spec = importlib.util.spec_from_file_location("e2e_tts_server", ROOT / "colab" / "tts_server.py")
++tts_server = importlib.util.module_from_spec(_spec)
++_spec.loader.exec_module(tts_server)
++
++
++class _FakeTranscriptions:
++    calls = []
++
++    def create(self, **kw):
++        type(self).calls.append(kw)
++        return types.SimpleNamespace(text="شقة عادية")
++
++
++stt_plugin._client = types.SimpleNamespace(audio=types.SimpleNamespace(transcriptions=_FakeTranscriptions()))
++
++
++@pytest.fixture(scope="module")
++def gpu_server():
++    import uvicorn
++
++    with socket.socket() as s:
++        s.bind(("127.0.0.1", 0))
++        port = s.getsockname()[1]
++
++    server = uvicorn.Server(uvicorn.Config(tts_server.app, host="127.0.0.1", port=port, log_level="warning"))
++    thread = threading.Thread(target=server.run, daemon=True)
++    thread.start()
++    url = f"http://127.0.0.1:{port}"
++
++    for _ in range(100):
++        try:
++            with urllib.request.urlopen(url + "/health", timeout=1) as r:
++                if json.loads(r.read())["loaded"]:
++                    break
++        except Exception:
++            time.sleep(0.1)
++    yield url
++    server.should_exit = True
++
++
++@pytest.fixture(scope="module")
++def client(gpu_server, fake_modules):
++    names = ("TTS_REMOTE_URL", "TTS_REMOTE_TOKEN", "TTS_WARM_CACHE", "CHAT_DB_PATH")
++    saved = {n: getattr(config, n) for n in names}
++    saved_speaker = tts_plugin._remote_speaker
++
++    config.TTS_REMOTE_URL = gpu_server
++    config.TTS_REMOTE_TOKEN = TOKEN
++    config.TTS_WARM_CACHE = False
++    config.CHAT_DB_PATH = Path(_tmp) / "chat.db"
++    tts_plugin._remote_speaker = None
++
++    try:
++        from backend import main
++        from backend.audio import recorder
++        from backend.websocket import handler
++
++        # Nothing from the test may land in the real backend/data folder.
++        handler.TTS_CACHE_DIR = Path(_tmp) / "tts_cache"
++        handler.ROOM_GRAPH_DIR = Path(_tmp) / "room_graphs"
++        recorder.RECORDINGS_DIR = Path(_tmp) / "recordings"
++
++        assert main.VOICE_ENABLED, "voice route was not registered"
++
++        with TestClient(main.app) as c:
++            yield c
++
++    finally:
++        for n, v in saved.items():
++            setattr(config, n, v)
++        tts_plugin._remote_speaker = saved_speaker
++
++
++def _speech_burst(seconds=1.0, rate=24000):
++    t = np.arange(int(seconds * rate)) / rate
++    return (0.4 * np.sin(2 * np.pi * 300 * t) * 32767).astype("<i2").tobytes()
++
++
++def _silence(seconds=1.0, rate=24000):
++    return np.zeros(int(seconds * rate), dtype="<i2").tobytes()
++
++
++def _collect_turn(ws):
++    """Read until turn_playback_end; return (events, audio_bytes_received)."""
++    events, audio = [], 0
++    while True:
++        msg = ws.receive()
++        if msg.get("bytes"):
++            audio += len(msg["bytes"])
++            continue
++        data = json.loads(msg["text"])
++        events.append(data)
++        if data["type"] == "turn_playback_end":
++            return events, audio
++        assert data["type"] != "error", data
++
++
++# ============================================================
++# TEXT
++# ============================================================
++
++def test_text_chat_still_works(client):
++    r = client.post("/sessions", json={})
++    assert r.status_code == 200, r.text
++    session_id = r.json()["session_id"]
++    first = r.json()["reply"]
++
++    assert first["text"], "greeting should be non-empty"
++
++    r = client.post(f"/sessions/{session_id}/messages", json={"text": "عايز شقة"})
++    assert r.status_code == 200, r.text
++    reply = r.json()
++    reply = reply.get("reply", reply)
++
++    assert reply["text"], "agent should answer a typed message"
++    print("\n[TEXT] greeting:", first["text"][:60], "| reply:", reply["text"][:60])
++
++
++# ============================================================
++# VOICE
++# ============================================================
++
++def test_voice_round_trip(client):
++    session_id = client.post("/sessions", json={}).json()["session_id"]
++
++    with client.websocket_connect(f"/sessions/{session_id}/voice") as ws:
++
++        # 1) the agent speaks first: greeting audio generated by the (remote) TTS
++        events, audio = _collect_turn(ws)
++        kinds = [e["type"] for e in events]
++        assert "turn" in kinds and "tts_start" in kinds and "tts_end" in kinds
++        assert audio > 20000, "no audio arrived from the TTS"
++        start = next(e for e in events if e["type"] == "tts_start")
++        assert start["sample_rate"] == 24000
++        print("\n[VOICE] greeting audio bytes:", audio)
++
++        ws.send_text(json.dumps({"type": "playback_done"}))
++
++        # The server ignores the mic for 0.4 s after playback (echo guard);
++        # a real microphone streams in real time, so wait it out.
++        time.sleep(0.7)
++
++        # 2) the user speaks: loud burst then silence -> VAD -> STT -> agent -> TTS
++        for i in range(0, len(_speech_burst()), 4800 * 2):
++            ws.send_bytes(_speech_burst()[i : i + 4800 * 2])
++        silence = _silence(1.5)
++        for i in range(0, len(silence), 4800 * 2):
++            ws.send_bytes(silence[i : i + 4800 * 2])
++
++        seen, audio2 = [], 0
++        while True:
++            msg = ws.receive()
++            if msg.get("bytes"):
++                audio2 += len(msg["bytes"])
++                continue
++            assert msg.get("text") is not None, f"connection closed early; events so far: {seen}; msg={msg}"
++            data = json.loads(msg["text"])
++            seen.append(data["type"])
++            assert data["type"] != "error", data
++            if data["type"] == "transcript":
++                assert data["text"] == "شقة عادية"
++            if data["type"] == "turn_playback_end":
++                break
++
++        print("[VOICE] events after speaking:", seen, "| reply audio bytes:", audio2)
++
++        for needed in ("speech_started", "speech_ended", "transcript", "assistant", "tts_start", "tts_end"):
++            assert needed in seen, f"missing {needed}: {seen}"
++
++        assert audio2 > 20000, "agent's spoken reply had no audio"
++        assert _FakeTranscriptions.calls, "Cohere STT was never called"
++
++        ws.send_text(json.dumps({"type": "end"}))
++
++    # 3) the spoken turn is in the same session history as typed ones
++    history = client.get(f"/sessions/{session_id}").json()
++    texts = json.dumps(history, ensure_ascii=False)
++    assert "شقة عادية" in texts, "spoken answer missing from the saved chat"
++
++
++# ============================================================
++# TEXT without any voice packages installed
++# ============================================================
++
++def test_text_chat_works_when_voice_packages_are_missing():
++    """
++    A machine without torch / silero-vad must still run the text chat:
++    the voice route is skipped (VOICE_ENABLED False), nothing crashes.
++    Runs in a fresh interpreter with those packages blocked.
++    """
++    import subprocess
++    import textwrap
++
++    code = textwrap.dedent(
++        """
++        import sys
++
++        class Block:
++            def find_spec(self, name, path=None, target=None):
++                if name.split(".")[0] in ("torch", "torchaudio", "silero_vad"):
++                    raise ImportError("blocked for this test: " + name)
++
++        sys.meta_path.insert(0, Block())
++
++        from fastapi.testclient import TestClient
++        from backend.agent import graph
++
++        async def fake(**kw):
++            return {"kind": "none"}
++
++        graph.process_turn = fake
++
++        from backend import main
++
++        assert main.VOICE_ENABLED is False, "voice should be disabled"
++
++        with TestClient(main.app) as c:
++            r = c.post("/sessions", json={})
++            assert r.status_code == 200, r.text
++            sid = r.json()["session_id"]
++            r = c.post(f"/sessions/{sid}/messages", json={"text": "hi"})
++            assert r.status_code == 200, r.text
++            assert c.get("/health").json() == {"status": "ok"}
++            assert c.get("/").status_code == 200
++
++        print("TEXT-ONLY-OK")
++        """
++    )
++
++    env = dict(
++        os.environ,
++        GROQ_API_KEY="test",
++        CHAT_DB_PATH=str(Path(_tmp) / "textonly.db"),
++        PYTHONDONTWRITEBYTECODE="1",
++    )
++
++    result = subprocess.run(
++        [sys.executable, "-c", code],
++        cwd=ROOT, env=env, capture_output=True, text=True, timeout=120,
++    )
++
++    assert "TEXT-ONLY-OK" in result.stdout, result.stdout[-1500:] + result.stderr[-1500:]
+diff --git a/backend/tests/test_voice_plugins.py b/backend/tests/test_voice_plugins.py
+new file mode 100644
+index 00000000..04921310
+--- /dev/null
++++ b/backend/tests/test_voice_plugins.py
+@@ -0,0 +1,129 @@
++"""
++Offline tests for the STT/TTS plugins. No network, no model downloads:
++Cohere and OmniVoice are replaced by small fakes, so these check the
++glue (WAV wrapping, PCM conversion, one-at-a-time generation, cache id).
++
++Run from the repo root:  python -m pytest backend/tests/test_voice_plugins.py
++"""
++
++import asyncio
++import io
++import os
++import types
++import wave
++
++import numpy as np
++
++os.environ.setdefault("GROQ_API_KEY", "test")
++os.environ["COHERE_API_KEY"] = "test-key"
++
++from backend import config, stt_plugin, tts_plugin  # noqa: E402
++
++
++# ---------------- STT ----------------
++
++class _FakeTranscriptions:
++    def __init__(self):
++        self.calls = []
++
++    def create(self, **kwargs):
++        self.calls.append(kwargs)
++        return types.SimpleNamespace(text="  عايز شقة ٣ أوض  ")
++
++
++def _fake_cohere_client():
++    transcriptions = _FakeTranscriptions()
++    client = types.SimpleNamespace(audio=types.SimpleNamespace(transcriptions=transcriptions))
++    return client, transcriptions
++
++
++def test_stt_sends_a_valid_wav_and_trims_the_text(monkeypatch):
++    client, transcriptions = _fake_cohere_client()
++    monkeypatch.setattr(stt_plugin, "_client", client)
++
++    pcm = (np.zeros(16000, dtype="<i2")).tobytes()  # 1 s of silence at 16 kHz
++    text = asyncio.run(stt_plugin.CohereArabicSTT().transcribe(pcm, 16000))
++
++    assert text == "عايز شقة ٣ أوض"
++
++    call = transcriptions.calls[0]
++    assert call["model"] == config.COHERE_STT_MODEL
++    assert call["language"] == "ar"
++
++    name, wav_bytes, content_type = call["file"]
++    assert content_type == "audio/wav"
++
++    with wave.open(io.BytesIO(wav_bytes)) as w:
++        assert (w.getnchannels(), w.getsampwidth(), w.getframerate()) == (1, 2, 16000)
++        assert w.getnframes() == 16000
++
++
++def test_stt_skips_empty_and_tiny_clips(monkeypatch):
++    client, transcriptions = _fake_cohere_client()
++    monkeypatch.setattr(stt_plugin, "_client", client)
++
++    stt = stt_plugin.CohereArabicSTT()
++
++    assert asyncio.run(stt.transcribe(b"", 16000)) == ""
++    assert asyncio.run(stt.transcribe(b"\x00\x00" * 100, 16000)) == ""
++    assert transcriptions.calls == []
++
++
++# ---------------- TTS ----------------
++
++class _FakeOmniVoice:
++    sampling_rate = 24000
++    running = 0
++    max_running = 0
++
++    def generate(self, **kwargs):
++        import time
++
++        type(self).running += 1
++        type(self).max_running = max(type(self).max_running, type(self).running)
++        time.sleep(0.05)
++        type(self).running -= 1
++        self.last_kwargs = kwargs
++        return [np.array([0.0, 0.5, -0.5, 2.0], dtype=np.float32)]  # 2.0 must clip
++
++
++def test_tts_returns_pcm16_and_rate(monkeypatch):
++    fake = _FakeOmniVoice()
++    monkeypatch.setattr(tts_plugin, "_model", fake)
++    monkeypatch.setattr(tts_plugin, "_clone_prompt", "PROMPT")
++
++    pcm, rate = asyncio.run(tts_plugin.OmniVoiceTTS().synthesize("أهلاً"))
++
++    assert rate == 24000
++    samples = np.frombuffer(pcm, dtype="<i2")
++    assert list(samples) == [0, 16383, -16383, 32767]
++    assert fake.last_kwargs["voice_clone_prompt"] == "PROMPT"
++    assert fake.last_kwargs["num_step"] == config.TTS_NUM_STEP
++
++
++def test_tts_empty_text_returns_nothing(monkeypatch):
++    monkeypatch.setattr(tts_plugin, "_model", _FakeOmniVoice())
++    assert asyncio.run(tts_plugin.OmniVoiceTTS().synthesize("   ")) == (b"", 0)
++
++
++def test_tts_never_generates_two_clips_at_once(monkeypatch):
++    fake = _FakeOmniVoice()
++    _FakeOmniVoice.max_running = 0
++    monkeypatch.setattr(tts_plugin, "_model", fake)
++
++    async def run():
++        tts = tts_plugin.OmniVoiceTTS()
++        await asyncio.gather(*[tts.synthesize(f"جملة {i}") for i in range(4)])
++
++    asyncio.run(run())
++
++    assert _FakeOmniVoice.max_running == 1
++
++
++def test_speaker_id_changes_with_the_adapter(monkeypatch):
++    a = tts_plugin._speaker_id()
++    monkeypatch.setattr(config, "TTS_ADAPTER", "someone/else")
++    b = tts_plugin._speaker_id()
++
++    assert a != b
++    assert "/" not in a and a.startswith("omnivoice-masri-")
+diff --git a/backend/tts_plugin.py b/backend/tts_plugin.py
+index e69de29b..0ad687e8 100644
+--- a/backend/tts_plugin.py
++++ b/backend/tts_plugin.py
+@@ -0,0 +1,337 @@
++"""
++Text-to-speech for voice mode: OmniVoice (k2-fsa) + the Egyptian Arabic
++LoRA adapter taherelmatbouly/omnivoice-masri-100h-lora.
++
++Used by backend/websocket/handler.py as:
++
++    tts = OmniVoiceTTS()
++    pcm16_bytes, sample_rate = await tts.synthesize("أهلاً بيك")
++    tts.speaker      # part of the on-disk cache file name
++
++How it works
++------------
++- The model is heavy, so ONE copy is loaded lazily and shared by every
++  connection (the handler creates a new OmniVoiceTTS per connection).
++- The adapter is applied with OmniVoice's own loader and MERGED into the
++  base weights once, so generation is the normal OmniVoice.generate().
++- generate() is not safe to run twice at once on one model, so every
++  call goes through a single worker thread. Calls queue up; the event
++  loop (and the WebSocket) never blocks.
++- The reference voice is encoded once and reused for every clip.
++
++Two modes
++---------
++- LOCAL (default): the model runs inside this server (needs
++  `pip install omnivoice peft`).
++- REMOTE: set TTS_REMOTE_URL / TTS_REMOTE_TOKEN and this server loads
++  nothing. Each clip is requested over HTTPS from the GPU server in
++  colab/omnivoice_tts_server.ipynb (exposed through a Cloudflare
++  tunnel). The voice, adapter and speed are then set in the notebook.
++
++Settings live in backend/config.py (TTS_*).
++"""
++
++import asyncio
++import hashlib
++import json
++import logging
++import threading
++import urllib.error
++import urllib.request
++from concurrent.futures import ThreadPoolExecutor
++from pathlib import Path
++
++import numpy as np
++
++from backend import config
++
++logger = logging.getLogger("tts")
++
++_model = None
++_clone_prompt = None
++_load_lock = threading.Lock()
++
++# max_workers=1 is the whole point: one generation at a time.
++_executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="omnivoice")
++
++
++# ============================================================
++# Loading
++# ============================================================
++
++def _pick_device() -> str:
++
++    if config.TTS_DEVICE != "auto":
++        return config.TTS_DEVICE
++
++    import torch
++
++    return "cuda:0" if torch.cuda.is_available() else "cpu"
++
++
++def _apply_adapter(model, adapter: str):
++    """Attach the LoRA and merge it into the base weights."""
++
++    try:
++        from omnivoice.utils.lora import load_lora_adapter
++
++        return load_lora_adapter(model, adapter, merge=True)
++
++    except ImportError:
++        # Older omnivoice release without the helper: same steps by hand.
++        from peft import PeftModel
++
++        return PeftModel.from_pretrained(model, adapter).merge_and_unload()
++
++
++def _load() -> None:
++    """Load the model once. Safe to call from any thread, any number of times."""
++
++    global _model, _clone_prompt
++
++    if _model is not None:
++        return
++
++    with _load_lock:
++
++        if _model is not None:
++            return
++
++        import torch
++        from omnivoice import OmniVoice
++
++        device = _pick_device()
++
++        # float16 only makes sense on a GPU; CPU needs float32.
++        dtype = torch.float16 if device.startswith("cuda") else torch.float32
++
++        logger.info("[TTS] Loading %s on %s (%s)", config.TTS_BASE_MODEL, device, dtype)
++
++        model = OmniVoice.from_pretrained(
++            config.TTS_BASE_MODEL, device_map=device, dtype=dtype
++        )
++
++        if config.TTS_ADAPTER:
++            logger.info("[TTS] Applying LoRA adapter %s", config.TTS_ADAPTER)
++            model = _apply_adapter(model, config.TTS_ADAPTER)
++
++        model.eval()
++
++        if config.TTS_REF_AUDIO:
++
++            if not Path(config.TTS_REF_AUDIO).is_file():
++                raise FileNotFoundError(
++                    f"TTS_REF_AUDIO not found: {config.TTS_REF_AUDIO}"
++                )
++
++            if not config.TTS_REF_TEXT:
++                logger.warning(
++                    "[TTS] TTS_REF_TEXT is empty: OmniVoice will download Whisper "
++                    "to transcribe the reference clip. Set TTS_REF_TEXT to avoid that."
++                )
++
++            _clone_prompt = model.create_voice_clone_prompt(
++                ref_audio=config.TTS_REF_AUDIO,
++                ref_text=config.TTS_REF_TEXT or None,
++            )
++
++            logger.info("[TTS] Reference voice ready: %s", config.TTS_REF_AUDIO)
++
++        else:
++            logger.warning(
++                "[TTS] No TTS_REF_AUDIO set: the voice will change from clip to clip."
++            )
++
++        _model = model
++
++        logger.info("[TTS] Ready | sample_rate=%s", model.sampling_rate)
++
++
++# ============================================================
++# Generation (runs in the worker thread)
++# ============================================================
++
++def _generate_blocking(text: str) -> tuple[bytes, int]:
++
++    import torch
++
++    _load()
++
++    kwargs = {"text": text, "num_step": config.TTS_NUM_STEP}
++
++    if _clone_prompt is not None:
++        kwargs["voice_clone_prompt"] = _clone_prompt
++
++    if config.TTS_LANGUAGE:
++        kwargs["language"] = config.TTS_LANGUAGE
++
++    if config.TTS_SPEED != 1.0:
++        kwargs["speed"] = config.TTS_SPEED
++
++    with torch.inference_mode():
++        audios = _model.generate(**kwargs)
++
++    wave_f32 = np.asarray(audios[0], dtype=np.float32).reshape(-1)
++
++    pcm16 = (np.clip(wave_f32, -1.0, 1.0) * 32767.0).astype("<i2").tobytes()
++
++    return pcm16, int(_model.sampling_rate)
++
++
++# ============================================================
++# Public interface
++# ============================================================
++
++def _remote_enabled() -> bool:
++
++    return bool(config.TTS_REMOTE_URL)
++
++
++# ============================================================
++# Remote GPU server (Colab through a Cloudflare tunnel)
++# ============================================================
++
++_remote_speaker: str | None = None
++
++
++def _remote_call(path: str, payload: dict | None = None, timeout: float | None = None):
++    """
++    One HTTPS call to the GPU server. Returns (body_bytes, headers).
++    Plain urllib on purpose: no extra dependency. Blocking, so it is
++    always called from a worker thread.
++    """
++
++    if not config.TTS_REMOTE_TOKEN:
++        raise RuntimeError("TTS_REMOTE_URL is set but TTS_REMOTE_TOKEN is empty.")
++
++    request = urllib.request.Request(
++        config.TTS_REMOTE_URL + path,
++        data=json.dumps(payload).encode("utf-8") if payload is not None else None,
++        method="POST" if payload is not None else "GET",
++        headers={
++            "Authorization": f"Bearer {config.TTS_REMOTE_TOKEN}",
++            "Content-Type": "application/json",
++            # Cloudflare can reject urllib's default User-Agent.
++            "User-Agent": "floorplan-agent/1.0",
++        },
++    )
++
++    try:
++        with urllib.request.urlopen(
++            request, timeout=timeout or config.TTS_REMOTE_TIMEOUT
++        ) as response:
++            return response.read(), response.headers
++
++    except urllib.error.HTTPError as exc:
++
++        detail = exc.read()[:200].decode("utf-8", "replace")
++
++        if exc.code in (401, 403):
++            hint = "wrong TTS_REMOTE_TOKEN"
++        elif exc.code in (502, 503, 504, 530):
++            hint = "the Colab server is down, still loading, or the tunnel URL changed"
++        else:
++            hint = "unexpected response"
++
++        raise RuntimeError(f"TTS server returned {exc.code} ({hint}): {detail}") from exc
++
++    except urllib.error.URLError as exc:
++        raise RuntimeError(
++            f"Cannot reach the TTS server at {config.TTS_REMOTE_URL}: {exc.reason}"
++        ) from exc
++
++
++def _remote_synthesize_blocking(text: str) -> tuple[bytes, int]:
++
++    body, headers = _remote_call("/synthesize", {"text": text})
++
++    return body, int(headers.get("X-Sample-Rate", "24000"))
++
++
++def _remote_speaker_id() -> str:
++    """
++    The voice identity lives on the GPU server, so ask it. Cached once it
++    answers, so cache file names stay stable across Colab sessions (the
++    tunnel URL changes every time, the voice does not).
++    """
++
++    global _remote_speaker
++
++    if _remote_speaker is not None:
++        return _remote_speaker
++
++    try:
++        body, _ = _remote_call("/info", timeout=8)
++        info = json.loads(body)
++        _remote_speaker = str(info["speaker"])
++
++        logger.info(
++            "[TTS] Remote server ready | speaker=%s | device=%s",
++            _remote_speaker,
++            info.get("device"),
++        )
++
++        return _remote_speaker
++
++    except Exception as exc:
++        logger.warning("[TTS] Remote server not reachable yet: %s", exc)
++
++        # Deliberately NOT cached, and a different name, so clips made while
++        # the server is unreachable can never be mixed into the real voice's cache.
++        return "omnivoice-remote-unknown"
++
++
++async def preload() -> None:
++    """Get ready in the background (called at server start)."""
++
++    loop = asyncio.get_running_loop()
++
++    try:
++        if _remote_enabled():
++            await loop.run_in_executor(None, _remote_speaker_id)
++        else:
++            await loop.run_in_executor(_executor, _load)
++
++    except Exception:
++        logger.exception("[TTS] Preload failed (it will be retried on first use)")
++
++
++def _speaker_id() -> str:
++    """
++    Goes into every cached clip's file name. It changes whenever the
++    adapter, reference voice, language or speed changes, so old audio
++    is never replayed in the wrong voice.
++    """
++
++    h = hashlib.sha256()
++
++    h.update((config.TTS_ADAPTER or "base").encode())
++    h.update((config.TTS_REF_TEXT or "").encode())
++    h.update((config.TTS_LANGUAGE or "").encode())
++    h.update(str(config.TTS_SPEED).encode())
++
++    if config.TTS_REF_AUDIO and Path(config.TTS_REF_AUDIO).is_file():
++        h.update(Path(config.TTS_REF_AUDIO).read_bytes())
++
++    return f"omnivoice-masri-{h.hexdigest()[:8]}"
++
++
++class OmniVoiceTTS:
++
++    def __init__(self):
++        self.speaker = _remote_speaker_id() if _remote_enabled() else _speaker_id()
++
++    async def synthesize(self, text: str) -> tuple[bytes, int]:
++        """Text in, (PCM16 mono bytes, sample_rate) out. ("", 0) for empty text."""
++
++        text = (text or "").strip()
++
++        if not text:
++            return b"", 0
++
++        loop = asyncio.get_running_loop()
++
++        if _remote_enabled():
++            return await loop.run_in_executor(None, _remote_synthesize_blocking, text)
++
++        return await loop.run_in_executor(_executor, _generate_blocking, text)
+diff --git a/backend/websocket/handler.py b/backend/websocket/handler.py
+index b1b56060..bc7da008 100644
+--- a/backend/websocket/handler.py
++++ b/backend/websocket/handler.py
+@@ -54,6 +54,7 @@ from pathlib import Path
+ 
+ from fastapi import WebSocket, WebSocketDisconnect
+ 
++from backend import config
+ from backend.agent.graph import agent_graph, manager
+ from backend.audio.audio_utils import (
+     TARGET_SAMPLE_RATE,
+@@ -65,7 +66,7 @@ from backend.audio.buffer import AudioBuffer
+ from backend.audio.recorder import AnswerRecorder
+ from backend.audio.vad import VoiceActivityDetector
+ from backend.stt_plugin import CohereArabicSTT
+-from backend.tts_plugin import VoiceTutTTS
++from backend.tts_plugin import OmniVoiceTTS
+ 
+ 
+ logger = logging.getLogger("websocket")
+@@ -162,7 +163,7 @@ def _write_cached_wav(path: Path, audio: bytes, sample_rate: int) -> None:
+ 
+ 
+ async def _synthesize_and_store(
+-    tts: VoiceTutTTS, path: Path, item_id: str, text: str
++    tts: OmniVoiceTTS, path: Path, item_id: str, text: str
+ ) -> tuple[bytes, int]:
+ 
+     logger.info("[TTS] Cache miss, generating | id=%s", item_id)
+@@ -178,7 +179,7 @@ async def _synthesize_and_store(
+ 
+ 
+ async def _get_or_synthesize(
+-    tts: VoiceTutTTS, item_id: str, text: str
++    tts: OmniVoiceTTS, item_id: str, text: str
+ ) -> tuple[bytes, int]:
+ 
+     path = _cache_path(item_id, text, tts.speaker)
+@@ -210,13 +211,16 @@ def _static_items(lang: str) -> list[tuple[str, str]]:
+     return items
+ 
+ 
+-async def _warm_cache(tts: VoiceTutTTS, lang: str) -> None:
++async def _warm_cache(tts: OmniVoiceTTS, lang: str) -> None:
+     """
+     Generate every static clip once, in the background, one at a time.
+     The first connection does not wait for this: a clip that is not
+     ready yet is simply generated on demand.
+     """
+ 
++    if not config.TTS_WARM_CACHE:
++        return
++
+     key = f"{tts.speaker}:{lang}"
+ 
+     if key in _warmed:
+@@ -312,7 +316,7 @@ def make_voice_endpoint(store, lock_for, build_reply):
+         recorder = AnswerRecorder(session_id)
+         vad = VoiceActivityDetector(min_silence_duration_ms=DEFAULT_SILENCE_MS)
+         stt = CohereArabicSTT()
+-        tts = VoiceTutTTS()
++        tts = OmniVoiceTTS()
+ 
+         resampler = StreamResampler(
+             source_rate=INPUT_SAMPLE_RATE,
+diff --git a/colab/omnivoice_tts_server.ipynb b/colab/omnivoice_tts_server.ipynb
+new file mode 100644
+index 00000000..eed4048f
+--- /dev/null
++++ b/colab/omnivoice_tts_server.ipynb
+@@ -0,0 +1,570 @@
++{
++ "cells": [
++  {
++   "cell_type": "markdown",
++   "id": "ef2b00e8",
++   "metadata": {},
++   "source": [
++    "# OmniVoice Masri TTS — Server + Cloudflare Tunnel\n",
++    "\n",
++    "Loads OmniVoice with the Egyptian (Masri) LoRA adapter, serves it behind a small\n",
++    "FastAPI wrapper, and exposes it publicly via a Cloudflare Quick Tunnel so the local\n",
++    "backend can reach it.\n",
++    "\n",
++    "**Before you start:** Runtime → Change runtime type → T4 GPU.\n",
++    "\n",
++    "**Note:** the tunnel URL is random and changes every time this notebook is (re)run,\n",
++    "and so does the access token. The last cells print both as two ready-to-paste lines\n",
++    "for the backend's `.env`. Update them after every restart."
++   ]
++  },
++  {
++   "cell_type": "code",
++   "execution_count": null,
++   "id": "2f56a177",
++   "metadata": {},
++   "outputs": [],
++   "source": [
++    "# System dependencies (ffmpeg is used when OmniVoice loads reference audio)\n",
++    "!apt-get update -qq\n",
++    "!apt-get install -y -qq ffmpeg"
++   ]
++  },
++  {
++   "cell_type": "code",
++   "execution_count": null,
++   "id": "588280fe",
++   "metadata": {},
++   "outputs": [],
++   "source": [
++    "# Python dependencies\n",
++    "# Colab already ships a CUDA build of PyTorch that OmniVoice works with,\n",
++    "# so torch is not reinstalled here.\n",
++    "!pip install -q omnivoice peft fastapi uvicorn python-multipart requests"
++   ]
++  },
++  {
++   "cell_type": "code",
++   "execution_count": null,
++   "id": "58f47939",
++   "metadata": {},
++   "outputs": [],
++   "source": [
++    "# Settings\n",
++    "import secrets\n",
++    "\n",
++    "ADAPTER = \"taherelmatbouly/omnivoice-masri-100h-lora\"\n",
++    "\n",
++    "# Reference voice: a clean 3-10 second Egyptian Arabic clip, and the EXACT words\n",
++    "# spoken in it. With a reference, every sentence is spoken by the same voice.\n",
++    "# Without one (REF_AUDIO = \"\"), the voice changes from sentence to sentence.\n",
++    "# The next cell uploads the clip. If REF_TEXT is empty, OmniVoice downloads\n",
++    "# Whisper to transcribe the clip itself (slower start, less accurate).\n",
++    "REF_AUDIO = \"/content/ref.wav\"\n",
++    "REF_TEXT = \"\"\n",
++    "\n",
++    "NUM_STEP = 32        # diffusion steps per sentence: lower = faster, higher = better\n",
++    "SPEED = 1.0          # 1.0 = normal speaking speed\n",
++    "TTS_LANGUAGE = \"\"    # optional language hint (e.g. \"arz\"); empty = none\n",
++    "\n",
++    "# Shared secret. The tunnel URL is public, so this is what stops strangers\n",
++    "# from using your GPU. A new one is generated on every run.\n",
++    "TTS_TOKEN = secrets.token_urlsafe(24)"
++   ]
++  },
++  {
++   "cell_type": "code",
++   "execution_count": null,
++   "id": "de2cb296",
++   "metadata": {},
++   "outputs": [],
++   "source": [
++    "# Upload the reference voice clip (skip it by cancelling the dialog).\n",
++    "import os\n",
++    "import shutil\n",
++    "from google.colab import files\n",
++    "\n",
++    "uploaded = files.upload()\n",
++    "\n",
++    "if uploaded:\n",
++    "    name = next(iter(uploaded))\n",
++    "    REF_AUDIO = os.path.join(\"/content\", name)\n",
++    "    if os.path.abspath(name) != REF_AUDIO:\n",
++    "        shutil.move(name, REF_AUDIO)\n",
++    "    print(f\"Reference clip saved to {REF_AUDIO}\")\n",
++    "else:\n",
++    "    REF_AUDIO = \"\"\n",
++    "    print(\"No clip uploaded: the voice will change from sentence to sentence.\")"
++   ]
++  },
++  {
++   "cell_type": "code",
++   "execution_count": null,
++   "id": "ed2f3a98",
++   "metadata": {},
++   "outputs": [],
++   "source": [
++    "%%writefile api.py\n",
++    "\"\"\"\n",
++    "GPU text-to-speech server for Google Colab.\n",
++    "\n",
++    "Runs OmniVoice + the Egyptian (Masri) LoRA once, keeps it in GPU memory,\n",
++    "and answers clip requests from the floor plan agent over HTTP. The\n",
++    "notebook (omnivoice_tts_server.ipynb) starts this with uvicorn and puts a\n",
++    "Cloudflare tunnel in front of it.\n",
++    "\n",
++    "Endpoints\n",
++    "    GET  /health       no auth. {\"status\", \"model\", \"loaded\": bool, \"error\": str|None}\n",
++    "    GET  /info         auth. {\"speaker\", \"sample_rate\", \"device\"}\n",
++    "    POST /synthesize   auth. JSON {\"text\": \"...\"}  ->  raw PCM16 mono bytes,\n",
++    "                       headers X-Sample-Rate and X-Speaker\n",
++    "\n",
++    "Auth is a shared secret: \"Authorization: Bearer <TTS_TOKEN>\". The tunnel\n",
++    "URL is public, so the token is what keeps strangers from using your GPU.\n",
++    "\n",
++    "Everything is configured with environment variables (the notebook sets\n",
++    "them): TTS_TOKEN (required), TTS_BASE_MODEL, TTS_ADAPTER, TTS_REF_AUDIO,\n",
++    "TTS_REF_TEXT, TTS_LANGUAGE, TTS_NUM_STEP, TTS_SPEED.\n",
++    "\"\"\"\n",
++    "\n",
++    "import hashlib\n",
++    "import hmac\n",
++    "import logging\n",
++    "import os\n",
++    "import threading\n",
++    "from contextlib import asynccontextmanager\n",
++    "from pathlib import Path\n",
++    "\n",
++    "import numpy as np\n",
++    "import torch\n",
++    "from fastapi import FastAPI, Header, HTTPException, Response\n",
++    "from pydantic import BaseModel, Field\n",
++    "\n",
++    "logger = logging.getLogger(\"tts-server\")\n",
++    "logging.basicConfig(level=logging.INFO)\n",
++    "\n",
++    "BASE_MODEL = os.getenv(\"TTS_BASE_MODEL\", \"k2-fsa/OmniVoice\")\n",
++    "ADAPTER = os.getenv(\"TTS_ADAPTER\", \"taherelmatbouly/omnivoice-masri-100h-lora\")\n",
++    "REF_AUDIO = os.getenv(\"TTS_REF_AUDIO\", \"\")\n",
++    "REF_TEXT = os.getenv(\"TTS_REF_TEXT\", \"\")\n",
++    "LANGUAGE = os.getenv(\"TTS_LANGUAGE\", \"\").strip() or None\n",
++    "NUM_STEP = int(os.getenv(\"TTS_NUM_STEP\", \"32\"))\n",
++    "SPEED = float(os.getenv(\"TTS_SPEED\", \"1.0\"))\n",
++    "TOKEN = os.getenv(\"TTS_TOKEN\", \"\")\n",
++    "\n",
++    "if not TOKEN:\n",
++    "    raise RuntimeError(\"TTS_TOKEN is not set. The server refuses to start without a secret.\")\n",
++    "\n",
++    "_state: dict = {\"model\": None, \"prompt\": None, \"speaker\": None, \"device\": None, \"error\": None}\n",
++    "\n",
++    "# One clip at a time on the GPU. FastAPI runs these sync endpoints in a\n",
++    "# thread pool, so without this lock two requests would run together.\n",
++    "_gpu_lock = threading.Lock()\n",
++    "\n",
++    "\n",
++    "def _speaker_id() -> str:\n",
++    "    \"\"\"Same recipe as backend/tts_plugin.py, so cache names match local runs.\"\"\"\n",
++    "\n",
++    "    h = hashlib.sha256()\n",
++    "\n",
++    "    h.update((ADAPTER or \"base\").encode())\n",
++    "    h.update((REF_TEXT or \"\").encode())\n",
++    "    h.update((LANGUAGE or \"\").encode())\n",
++    "    h.update(str(SPEED).encode())\n",
++    "\n",
++    "    if REF_AUDIO and Path(REF_AUDIO).is_file():\n",
++    "        h.update(Path(REF_AUDIO).read_bytes())\n",
++    "\n",
++    "    return f\"omnivoice-masri-{h.hexdigest()[:8]}\"\n",
++    "\n",
++    "\n",
++    "def _apply_adapter(model, adapter: str):\n",
++    "\n",
++    "    try:\n",
++    "        from omnivoice.utils.lora import load_lora_adapter\n",
++    "\n",
++    "        return load_lora_adapter(model, adapter, merge=True)\n",
++    "\n",
++    "    except ImportError:\n",
++    "        from peft import PeftModel\n",
++    "\n",
++    "        return PeftModel.from_pretrained(model, adapter).merge_and_unload()\n",
++    "\n",
++    "\n",
++    "def _load() -> None:\n",
++    "\n",
++    "    from omnivoice import OmniVoice\n",
++    "\n",
++    "    device = \"cuda:0\" if torch.cuda.is_available() else \"cpu\"\n",
++    "    dtype = torch.float16 if device.startswith(\"cuda\") else torch.float32\n",
++    "\n",
++    "    logger.info(\"Loading %s on %s (%s)\", BASE_MODEL, device, dtype)\n",
++    "\n",
++    "    model = OmniVoice.from_pretrained(BASE_MODEL, device_map=device, dtype=dtype)\n",
++    "\n",
++    "    if ADAPTER:\n",
++    "        logger.info(\"Applying LoRA adapter %s\", ADAPTER)\n",
++    "        model = _apply_adapter(model, ADAPTER)\n",
++    "\n",
++    "    model.eval()\n",
++    "\n",
++    "    prompt = None\n",
++    "\n",
++    "    if REF_AUDIO:\n",
++    "\n",
++    "        if not Path(REF_AUDIO).is_file():\n",
++    "            raise FileNotFoundError(f\"TTS_REF_AUDIO not found: {REF_AUDIO}\")\n",
++    "\n",
++    "        prompt = model.create_voice_clone_prompt(\n",
++    "            ref_audio=REF_AUDIO, ref_text=REF_TEXT or None\n",
++    "        )\n",
++    "\n",
++    "        logger.info(\"Reference voice ready: %s\", REF_AUDIO)\n",
++    "\n",
++    "    else:\n",
++    "        logger.warning(\"No TTS_REF_AUDIO: the voice will change from clip to clip.\")\n",
++    "\n",
++    "    _state.update(model=model, prompt=prompt, speaker=_speaker_id(), device=device)\n",
++    "\n",
++    "    # One throwaway clip so the first real request is not slow.\n",
++    "    _generate(\"مرحبا\")\n",
++    "\n",
++    "    logger.info(\"Ready | speaker=%s | sample_rate=%s\", _state[\"speaker\"], model.sampling_rate)\n",
++    "\n",
++    "\n",
++    "def _generate(text: str) -> tuple[bytes, int]:\n",
++    "\n",
++    "    model = _state[\"model\"]\n",
++    "\n",
++    "    kwargs = {\"text\": text, \"num_step\": NUM_STEP}\n",
++    "\n",
++    "    if _state[\"prompt\"] is not None:\n",
++    "        kwargs[\"voice_clone_prompt\"] = _state[\"prompt\"]\n",
++    "\n",
++    "    if LANGUAGE:\n",
++    "        kwargs[\"language\"] = LANGUAGE\n",
++    "\n",
++    "    if SPEED != 1.0:\n",
++    "        kwargs[\"speed\"] = SPEED\n",
++    "\n",
++    "    with _gpu_lock, torch.inference_mode():\n",
++    "        audios = model.generate(**kwargs)\n",
++    "\n",
++    "    wave = np.asarray(audios[0], dtype=np.float32).reshape(-1)\n",
++    "\n",
++    "    pcm16 = (np.clip(wave, -1.0, 1.0) * 32767.0).astype(\"<i2\").tobytes()\n",
++    "\n",
++    "    return pcm16, int(model.sampling_rate)\n",
++    "\n",
++    "\n",
++    "@asynccontextmanager\n",
++    "async def lifespan(_app: FastAPI):\n",
++    "\n",
++    "    # Load in a background thread: /health answers \"not ready\" meanwhile.\n",
++    "    threading.Thread(target=_load_safely, daemon=True).start()\n",
++    "\n",
++    "    yield\n",
++    "\n",
++    "\n",
++    "def _load_safely() -> None:\n",
++    "\n",
++    "    try:\n",
++    "        _load()\n",
++    "    except Exception as exc:\n",
++    "        logger.exception(\"Model failed to load\")\n",
++    "        _state[\"error\"] = f\"{type(exc).__name__}: {exc}\"\n",
++    "\n",
++    "\n",
++    "app = FastAPI(title=\"OmniVoice TTS server\", lifespan=lifespan)\n",
++    "\n",
++    "\n",
++    "def _check_auth(authorization: str | None) -> None:\n",
++    "\n",
++    "    expected = f\"Bearer {TOKEN}\"\n",
++    "\n",
++    "    if not authorization or not hmac.compare_digest(authorization, expected):\n",
++    "        raise HTTPException(401, \"Invalid or missing token.\")\n",
++    "\n",
++    "\n",
++    "class SynthRequest(BaseModel):\n",
++    "    text: str = Field(..., min_length=1, max_length=2000)\n",
++    "\n",
++    "\n",
++    "@app.get(\"/health\")\n",
++    "def health():\n",
++    "    return {\n",
++    "        \"status\": \"ok\",\n",
++    "        \"model\": \"OmniVoice-Masri-LoRA\",\n",
++    "        \"loaded\": _state[\"model\"] is not None,\n",
++    "        \"error\": _state[\"error\"],\n",
++    "    }\n",
++    "\n",
++    "\n",
++    "@app.get(\"/info\")\n",
++    "def info(authorization: str | None = Header(default=None)):\n",
++    "\n",
++    "    _check_auth(authorization)\n",
++    "\n",
++    "    if _state[\"model\"] is None:\n",
++    "        raise HTTPException(503, \"Model is still loading.\")\n",
++    "\n",
++    "    return {\n",
++    "        \"speaker\": _state[\"speaker\"],\n",
++    "        \"sample_rate\": int(_state[\"model\"].sampling_rate),\n",
++    "        \"device\": _state[\"device\"],\n",
++    "    }\n",
++    "\n",
++    "\n",
++    "@app.post(\"/synthesize\")\n",
++    "def synthesize(req: SynthRequest, authorization: str | None = Header(default=None)):\n",
++    "\n",
++    "    _check_auth(authorization)\n",
++    "\n",
++    "    if _state[\"model\"] is None:\n",
++    "        raise HTTPException(503, \"Model is still loading.\")\n",
++    "\n",
++    "    text = req.text.strip()\n",
++    "\n",
++    "    if not text:\n",
++    "        raise HTTPException(422, \"Text is empty.\")\n",
++    "\n",
++    "    pcm16, sample_rate = _generate(text)\n",
++    "\n",
++    "    return Response(\n",
++    "        content=pcm16,\n",
++    "        media_type=\"application/octet-stream\",\n",
++    "        headers={\"X-Sample-Rate\": str(sample_rate), \"X-Speaker\": _state[\"speaker\"]},\n",
++    "    )\n"
++   ]
++  },
++  {
++   "cell_type": "code",
++   "execution_count": null,
++   "id": "0893239c",
++   "metadata": {},
++   "outputs": [],
++   "source": [
++    "# Cloudflared binary (for the public tunnel)\n",
++    "import os\n",
++    "\n",
++    "BASE_DIR = \"/content\"\n",
++    "CLOUDFLARED_PATH = os.path.join(BASE_DIR, \"cloudflared\")\n",
++    "\n",
++    "!wget -q https://github.com/cloudflare/cloudflared/releases/latest/download/cloudflared-linux-amd64 -O {CLOUDFLARED_PATH}\n",
++    "!chmod +x {CLOUDFLARED_PATH}\n",
++    "\n",
++    "size = os.path.getsize(CLOUDFLARED_PATH) if os.path.exists(CLOUDFLARED_PATH) else 0\n",
++    "\n",
++    "if size < 1_000_000:  # the real binary is tens of MB; a failed download is tiny\n",
++    "    raise RuntimeError(\n",
++    "        f\"cloudflared download looks wrong (only {size} bytes) — \"\n",
++    "        \"check your network connection and re-run this cell.\"\n",
++    "    )\n",
++    "\n",
++    "print(f\"cloudflared downloaded OK ({size / 1_000_000:.1f} MB)\")"
++   ]
++  },
++  {
++   "cell_type": "code",
++   "execution_count": null,
++   "id": "03ce699b",
++   "metadata": {},
++   "outputs": [],
++   "source": [
++    "# Start the API server in the background and wait until it's actually\n",
++    "# ready (model loaded), instead of guessing with a fixed sleep.\n",
++    "\n",
++    "import os\n",
++    "import subprocess\n",
++    "import sys\n",
++    "import time\n",
++    "import requests\n",
++    "\n",
++    "SERVER_LOG = \"/content/omnivoice_server.log\"\n",
++    "MAX_WAIT_SECONDS = 600\n",
++    "\n",
++    "if REF_AUDIO and not os.path.exists(REF_AUDIO):\n",
++    "    raise RuntimeError(\n",
++    "        f\"Reference clip not found: {REF_AUDIO}. Run the upload cell, \"\n",
++    "        'or set REF_AUDIO = \"\" in the settings cell to use no reference voice.'\n",
++    "    )\n",
++    "\n",
++    "server_env = {\n",
++    "    **os.environ,\n",
++    "    \"TTS_TOKEN\": TTS_TOKEN,\n",
++    "    \"TTS_ADAPTER\": ADAPTER,\n",
++    "    \"TTS_REF_AUDIO\": REF_AUDIO,\n",
++    "    \"TTS_REF_TEXT\": REF_TEXT,\n",
++    "    \"TTS_NUM_STEP\": str(NUM_STEP),\n",
++    "    \"TTS_SPEED\": str(SPEED),\n",
++    "    \"TTS_LANGUAGE\": TTS_LANGUAGE,\n",
++    "}\n",
++    "\n",
++    "log_file = open(SERVER_LOG, \"w\")\n",
++    "\n",
++    "server_process = subprocess.Popen(\n",
++    "    [sys.executable, \"-m\", \"uvicorn\", \"api:app\", \"--host\", \"0.0.0.0\", \"--port\", \"8000\"],\n",
++    "    cwd=BASE_DIR,          # api.py was written here by %%writefile\n",
++    "    env=server_env,\n",
++    "    stdout=log_file,\n",
++    "    stderr=subprocess.STDOUT,\n",
++    ")\n",
++    "\n",
++    "print(\"Starting OmniVoice API (this includes model download + load — can take a while)...\")\n",
++    "\n",
++    "for elapsed in range(MAX_WAIT_SECONDS):\n",
++    "\n",
++    "    if server_process.poll() is not None:\n",
++    "        print(f\"Server process exited early (code {server_process.returncode}).\")\n",
++    "        print(f\"Check the log: {SERVER_LOG}\")\n",
++    "        break\n",
++    "\n",
++    "    try:\n",
++    "        response = requests.get(\"http://127.0.0.1:8000/health\", timeout=2)\n",
++    "        health = response.json() if response.status_code == 200 else {}\n",
++    "\n",
++    "        if health.get(\"error\"):\n",
++    "            print(\"Model failed to load:\", health[\"error\"])\n",
++    "            print(f\"Check the log: {SERVER_LOG}\")\n",
++    "            break\n",
++    "\n",
++    "        if health.get(\"loaded\"):\n",
++    "            print(\"OmniVoice API is up:\", health)\n",
++    "            break\n",
++    "    except requests.RequestException:\n",
++    "        pass\n",
++    "\n",
++    "    if elapsed % 10 == 0:\n",
++    "        print(f\"  ...waiting ({elapsed}s)\")\n",
++    "\n",
++    "    time.sleep(1)\n",
++    "\n",
++    "else:\n",
++    "    print(f\"API did not become ready within {MAX_WAIT_SECONDS}s — check {SERVER_LOG}\")"
++   ]
++  },
++  {
++   "cell_type": "code",
++   "execution_count": null,
++   "id": "66dd7f79",
++   "metadata": {},
++   "outputs": [],
++   "source": [
++    "# Open the Cloudflare Quick Tunnel and pull the public URL out of its\n",
++    "# log automatically — no manual copy/paste, since this URL is random\n",
++    "# and different on every run.\n",
++    "\n",
++    "import subprocess\n",
++    "import time\n",
++    "import re\n",
++    "import requests\n",
++    "\n",
++    "TUNNEL_LOG = \"/content/cloudflared.log\"\n",
++    "\n",
++    "tunnel_log_file = open(TUNNEL_LOG, \"w\")\n",
++    "\n",
++    "tunnel_process = subprocess.Popen(\n",
++    "    [CLOUDFLARED_PATH, \"tunnel\", \"--url\", \"http://127.0.0.1:8000\"],\n",
++    "    cwd=BASE_DIR,\n",
++    "    stdout=tunnel_log_file,\n",
++    "    stderr=subprocess.STDOUT,\n",
++    ")\n",
++    "\n",
++    "print(\"Starting Cloudflare tunnel...\")\n",
++    "\n",
++    "PUBLIC_URL = None\n",
++    "url_pattern = re.compile(r\"https://[a-zA-Z0-9\\-]+\\.trycloudflare\\.com\")\n",
++    "\n",
++    "for _ in range(60):\n",
++    "\n",
++    "    if tunnel_process.poll() is not None:\n",
++    "        print(f\"cloudflared exited early (code {tunnel_process.returncode}).\")\n",
++    "        print(f\"Check the log: {TUNNEL_LOG}\")\n",
++    "        break\n",
++    "\n",
++    "    time.sleep(1)\n",
++    "    with open(TUNNEL_LOG) as f:\n",
++    "        match = url_pattern.search(f.read())\n",
++    "    if match:\n",
++    "        PUBLIC_URL = match.group(0)\n",
++    "        break\n",
++    "\n",
++    "if not PUBLIC_URL:\n",
++    "    print(f\"Tunnel URL not found — check {TUNNEL_LOG}\")\n",
++    "else:\n",
++    "    try:\n",
++    "        r = requests.get(f\"{PUBLIC_URL}/health\", timeout=15)\n",
++    "        status = f\"reachable ({r.status_code})\" if r.ok else f\"responded with {r.status_code}\"\n",
++    "    except requests.RequestException as e:\n",
++    "        status = f\"NOT reachable yet ({e})\"\n",
++    "\n",
++    "    print(\"=\" * 60)\n",
++    "    print(\"OMNIVOICE PUBLIC URL\")\n",
++    "    print(PUBLIC_URL)\n",
++    "    print(\"Status:\", status)\n",
++    "    print(\"=\" * 60)\n",
++    "    print(\"This is a Quick Tunnel — the URL and token change on every restart.\")\n",
++    "    print(\"Paste these two lines into the backend's .env and restart the backend:\")\n",
++    "    print()\n",
++    "    print(f\"TTS_REMOTE_URL={PUBLIC_URL}\")\n",
++    "    print(f\"TTS_REMOTE_TOKEN={TTS_TOKEN}\")"
++   ]
++  },
++  {
++   "cell_type": "code",
++   "execution_count": null,
++   "id": "0ff9a430",
++   "metadata": {},
++   "outputs": [],
++   "source": [
++    "# Optional: hear one sentence through the public URL before using the agent.\n",
++    "\n",
++    "import time\n",
++    "import numpy as np\n",
++    "import requests\n",
++    "from IPython.display import Audio, display\n",
++    "\n",
++    "TEST_TEXT = \"أهلاً بيك، أنا مساعدك. عايز تصمم شقة بكام أوضة؟\"\n",
++    "\n",
++    "for attempt in range(5):   # a brand-new tunnel can need a few seconds\n",
++    "    try:\n",
++    "        start = time.perf_counter()\n",
++    "        r = requests.post(\n",
++    "            f\"{PUBLIC_URL}/synthesize\",\n",
++    "            json={\"text\": TEST_TEXT},\n",
++    "            headers={\"Authorization\": f\"Bearer {TTS_TOKEN}\"},\n",
++    "            timeout=120,\n",
++    "        )\n",
++    "        r.raise_for_status()\n",
++    "        break\n",
++    "    except requests.RequestException as e:\n",
++    "        print(\"retrying...\", e)\n",
++    "        time.sleep(4)\n",
++    "else:\n",
++    "    raise RuntimeError(\"The public URL never answered — check the tunnel cell.\")\n",
++    "\n",
++    "rate = int(r.headers[\"X-Sample-Rate\"])\n",
++    "wave = np.frombuffer(r.content, dtype=\"<i2\").astype(np.float32) / 32768\n",
++    "\n",
++    "print(f\"{len(wave) / rate:.1f}s of audio generated in {time.perf_counter() - start:.1f}s\")\n",
++    "display(Audio(wave, rate=rate))"
++   ]
++  }
++ ],
++ "metadata": {
++  "accelerator": "GPU",
++  "colab": {
++   "gpuType": "T4",
++   "provenance": []
++  },
++  "kernelspec": {
++   "display_name": "Python 3",
++   "name": "python3"
++  },
++  "language_info": {
++   "name": "python"
++  }
++ },
++ "nbformat": 4,
++ "nbformat_minor": 5
++}
+diff --git a/colab/tts_server.py b/colab/tts_server.py
+new file mode 100644
+index 00000000..7a684c5d
+--- /dev/null
++++ b/colab/tts_server.py
+@@ -0,0 +1,230 @@
++"""
++GPU text-to-speech server for Google Colab.
++
++Runs OmniVoice + the Egyptian (Masri) LoRA once, keeps it in GPU memory,
++and answers clip requests from the floor plan agent over HTTP. The
++notebook (omnivoice_tts_server.ipynb) starts this with uvicorn and puts a
++Cloudflare tunnel in front of it.
++
++Endpoints
++    GET  /health       no auth. {"status", "model", "loaded": bool, "error": str|None}
++    GET  /info         auth. {"speaker", "sample_rate", "device"}
++    POST /synthesize   auth. JSON {"text": "..."}  ->  raw PCM16 mono bytes,
++                       headers X-Sample-Rate and X-Speaker
++
++Auth is a shared secret: "Authorization: Bearer <TTS_TOKEN>". The tunnel
++URL is public, so the token is what keeps strangers from using your GPU.
++
++Everything is configured with environment variables (the notebook sets
++them): TTS_TOKEN (required), TTS_BASE_MODEL, TTS_ADAPTER, TTS_REF_AUDIO,
++TTS_REF_TEXT, TTS_LANGUAGE, TTS_NUM_STEP, TTS_SPEED.
++"""
++
++import hashlib
++import hmac
++import logging
++import os
++import threading
++from contextlib import asynccontextmanager
++from pathlib import Path
++
++import numpy as np
++import torch
++from fastapi import FastAPI, Header, HTTPException, Response
++from pydantic import BaseModel, Field
++
++logger = logging.getLogger("tts-server")
++logging.basicConfig(level=logging.INFO)
++
++BASE_MODEL = os.getenv("TTS_BASE_MODEL", "k2-fsa/OmniVoice")
++ADAPTER = os.getenv("TTS_ADAPTER", "taherelmatbouly/omnivoice-masri-100h-lora")
++REF_AUDIO = os.getenv("TTS_REF_AUDIO", "")
++REF_TEXT = os.getenv("TTS_REF_TEXT", "")
++LANGUAGE = os.getenv("TTS_LANGUAGE", "").strip() or None
++NUM_STEP = int(os.getenv("TTS_NUM_STEP", "32"))
++SPEED = float(os.getenv("TTS_SPEED", "1.0"))
++TOKEN = os.getenv("TTS_TOKEN", "")
++
++if not TOKEN:
++    raise RuntimeError("TTS_TOKEN is not set. The server refuses to start without a secret.")
++
++_state: dict = {"model": None, "prompt": None, "speaker": None, "device": None, "error": None}
++
++# One clip at a time on the GPU. FastAPI runs these sync endpoints in a
++# thread pool, so without this lock two requests would run together.
++_gpu_lock = threading.Lock()
++
++
++def _speaker_id() -> str:
++    """Same recipe as backend/tts_plugin.py, so cache names match local runs."""
++
++    h = hashlib.sha256()
++
++    h.update((ADAPTER or "base").encode())
++    h.update((REF_TEXT or "").encode())
++    h.update((LANGUAGE or "").encode())
++    h.update(str(SPEED).encode())
++
++    if REF_AUDIO and Path(REF_AUDIO).is_file():
++        h.update(Path(REF_AUDIO).read_bytes())
++
++    return f"omnivoice-masri-{h.hexdigest()[:8]}"
++
++
++def _apply_adapter(model, adapter: str):
++
++    try:
++        from omnivoice.utils.lora import load_lora_adapter
++
++        return load_lora_adapter(model, adapter, merge=True)
++
++    except ImportError:
++        from peft import PeftModel
++
++        return PeftModel.from_pretrained(model, adapter).merge_and_unload()
++
++
++def _load() -> None:
++
++    from omnivoice import OmniVoice
++
++    device = "cuda:0" if torch.cuda.is_available() else "cpu"
++    dtype = torch.float16 if device.startswith("cuda") else torch.float32
++
++    logger.info("Loading %s on %s (%s)", BASE_MODEL, device, dtype)
++
++    model = OmniVoice.from_pretrained(BASE_MODEL, device_map=device, dtype=dtype)
++
++    if ADAPTER:
++        logger.info("Applying LoRA adapter %s", ADAPTER)
++        model = _apply_adapter(model, ADAPTER)
++
++    model.eval()
++
++    prompt = None
++
++    if REF_AUDIO:
++
++        if not Path(REF_AUDIO).is_file():
++            raise FileNotFoundError(f"TTS_REF_AUDIO not found: {REF_AUDIO}")
++
++        prompt = model.create_voice_clone_prompt(
++            ref_audio=REF_AUDIO, ref_text=REF_TEXT or None
++        )
++
++        logger.info("Reference voice ready: %s", REF_AUDIO)
++
++    else:
++        logger.warning("No TTS_REF_AUDIO: the voice will change from clip to clip.")
++
++    _state.update(model=model, prompt=prompt, speaker=_speaker_id(), device=device)
++
++    # One throwaway clip so the first real request is not slow.
++    _generate("مرحبا")
++
++    logger.info("Ready | speaker=%s | sample_rate=%s", _state["speaker"], model.sampling_rate)
++
++
++def _generate(text: str) -> tuple[bytes, int]:
++
++    model = _state["model"]
++
++    kwargs = {"text": text, "num_step": NUM_STEP}
++
++    if _state["prompt"] is not None:
++        kwargs["voice_clone_prompt"] = _state["prompt"]
++
++    if LANGUAGE:
++        kwargs["language"] = LANGUAGE
++
++    if SPEED != 1.0:
++        kwargs["speed"] = SPEED
++
++    with _gpu_lock, torch.inference_mode():
++        audios = model.generate(**kwargs)
++
++    wave = np.asarray(audios[0], dtype=np.float32).reshape(-1)
++
++    pcm16 = (np.clip(wave, -1.0, 1.0) * 32767.0).astype("<i2").tobytes()
++
++    return pcm16, int(model.sampling_rate)
++
++
++@asynccontextmanager
++async def lifespan(_app: FastAPI):
++
++    # Load in a background thread: /health answers "not ready" meanwhile.
++    threading.Thread(target=_load_safely, daemon=True).start()
++
++    yield
++
++
++def _load_safely() -> None:
++
++    try:
++        _load()
++    except Exception as exc:
++        logger.exception("Model failed to load")
++        _state["error"] = f"{type(exc).__name__}: {exc}"
++
++
++app = FastAPI(title="OmniVoice TTS server", lifespan=lifespan)
++
++
++def _check_auth(authorization: str | None) -> None:
++
++    expected = f"Bearer {TOKEN}"
++
++    if not authorization or not hmac.compare_digest(authorization, expected):
++        raise HTTPException(401, "Invalid or missing token.")
++
++
++class SynthRequest(BaseModel):
++    text: str = Field(..., min_length=1, max_length=2000)
++
++
++@app.get("/health")
++def health():
++    return {
++        "status": "ok",
++        "model": "OmniVoice-Masri-LoRA",
++        "loaded": _state["model"] is not None,
++        "error": _state["error"],
++    }
++
++
++@app.get("/info")
++def info(authorization: str | None = Header(default=None)):
++
++    _check_auth(authorization)
++
++    if _state["model"] is None:
++        raise HTTPException(503, "Model is still loading.")
++
++    return {
++        "speaker": _state["speaker"],
++        "sample_rate": int(_state["model"].sampling_rate),
++        "device": _state["device"],
++    }
++
++
++@app.post("/synthesize")
++def synthesize(req: SynthRequest, authorization: str | None = Header(default=None)):
++
++    _check_auth(authorization)
++
++    if _state["model"] is None:
++        raise HTTPException(503, "Model is still loading.")
++
++    text = req.text.strip()
++
++    if not text:
++        raise HTTPException(422, "Text is empty.")
++
++    pcm16, sample_rate = _generate(text)
++
++    return Response(
++        content=pcm16,
++        media_type="application/octet-stream",
++        headers={"X-Sample-Rate": str(sample_rate), "X-Speaker": _state["speaker"]},
++    )
+diff --git a/frontend/index.html b/frontend/index.html
+index aa5603a4..7bc487ea 100644
+--- a/frontend/index.html
++++ b/frontend/index.html
+@@ -70,6 +70,10 @@
+   .icon:disabled { opacity: .45; cursor: not-allowed; }
+   #send { background: var(--user); color: var(--user-text); }
+   #send:disabled { opacity: .35; }
++  #wave.on { background: var(--accent); color: var(--bg); animation: pulse 1.6s infinite; }
++  @keyframes pulse { 0%, 100% { box-shadow: 0 0 0 0 rgba(193,95,60,.45); } 50% { box-shadow: 0 0 0 8px rgba(193,95,60,0); } }
++  #voiceStatus { display: none; margin: 0 16px 6px; font-size: 13px; color: var(--muted); text-align: center; }
++  #voiceStatus.show { display: block; }
+   details.graph { margin-top: 8px; font-size: 13px; }
+   details.graph pre { overflow-x: auto; direction: ltr; text-align: left; margin: 8px 0 0; }
+ </style>
+@@ -87,13 +91,15 @@
+   <div id="log" aria-live="polite"></div>
+   <div id="quick"></div>
+ 
++  <div id="voiceStatus" aria-live="polite"></div>
++
+   <div id="composer">
+     <textarea id="input" rows="1" dir="auto" placeholder="Describe your apartment…"></textarea>
+-    <!-- Reserved for later: dictation and voice mode. -->
++    <!-- Dictation (mic) is still to come; the wave button is voice mode. -->
+     <button class="icon" id="mic" disabled title="Dictation (coming soon)" aria-label="Dictation">
+       <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><rect x="9" y="3" width="6" height="11" rx="3"/><path d="M5 11a7 7 0 0 0 14 0M12 18v3"/></svg>
+     </button>
+-    <button class="icon" id="wave" disabled title="Voice mode (coming soon)" aria-label="Voice mode">
++    <button class="icon" id="wave" title="Voice mode" aria-label="Voice mode">
+       <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round"><path d="M4 10v4M8 6v12M12 3v18M16 7v10M20 10v4"/></svg>
+     </button>
+     <button class="icon" id="send" title="Send" aria-label="Send">
+@@ -263,6 +269,209 @@ input.addEventListener("keydown", (e) => {
+ sendBtn.onclick = () => send();
+ $("newChat").onclick = startSession;
+ 
++
++// ============================================================
++// Voice mode (wave button)
++// ============================================================
++// Talks to ws://.../sessions/{id}/voice. Sends the microphone as
++// PCM16 mono at 24 kHz, plays the agent's PCM16 clips, and tells the
++// server when playback has finished so it can open the mic again.
++
++const waveBtn = $("wave"), voiceStatus = $("voiceStatus");
++
++const WORKLET_SRC = `
++class PcmCapture extends AudioWorkletProcessor {
++  constructor() { super(); this.buf = new Int16Array(1920); this.n = 0; }   // 80 ms at 24 kHz
++  process(inputs) {
++    const ch = inputs[0] && inputs[0][0];
++    if (ch) {
++      for (let i = 0; i < ch.length; i++) {
++        const s = Math.max(-1, Math.min(1, ch[i]));
++        this.buf[this.n++] = s < 0 ? s * 0x8000 : s * 0x7fff;
++        if (this.n === this.buf.length) {
++          this.port.postMessage(this.buf.buffer.slice(0));
++          this.n = 0;
++        }
++      }
++    }
++    return true;
++  }
++}
++registerProcessor("pcm-capture", PcmCapture);`;
++
++let voice = null;   // the live voice session, or null
++
++function setVoiceStatus(text) {
++  voiceStatus.textContent = text || "";
++  voiceStatus.classList.toggle("show", !!text);
++}
++
++async function startVoice() {
++  if (voice || finished || !sessionId) return;
++
++  let stream, ctx;
++  try {
++    stream = await navigator.mediaDevices.getUserMedia({
++      audio: { channelCount: 1, echoCancellation: true, noiseSuppression: true },
++    });
++    ctx = new AudioContext({ sampleRate: 24000 });
++    await ctx.resume();   // browsers may start it suspended
++    const url = URL.createObjectURL(new Blob([WORKLET_SRC], { type: "application/javascript" }));
++    await ctx.audioWorklet.addModule(url);
++    URL.revokeObjectURL(url);
++  } catch (e) {
++    if (stream) stream.getTracks().forEach((t) => t.stop());
++    addBubble("assistant", "Could not start the microphone: " + e.message, "error");
++    return;
++  }
++
++  const proto = location.protocol === "https:" ? "wss" : "ws";
++  const ws = new WebSocket(`${proto}://${location.host}/sessions/${sessionId}/voice`);
++  ws.binaryType = "arraybuffer";
++
++  const v = {
++    ws, stream, ctx,
++    playEnd: 0,          // AudioContext time when everything queued has played
++    clipRate: 24000,
++    clipBytes: [],       // chunks of the clip currently being received
++    leftover: null,      // a stray odd byte between chunks
++    ackTimer: null,
++    closing: false,
++  };
++  voice = v;
++
++  const source = ctx.createMediaStreamSource(stream);
++  const worklet = new AudioWorkletNode(ctx, "pcm-capture");
++  worklet.port.onmessage = (e) => { if (ws.readyState === 1) ws.send(e.data); };
++  source.connect(worklet);   // not connected to the speakers: no echo of your own voice
++  v.worklet = worklet;
++
++  waveBtn.classList.add("on");
++  waveBtn.title = "Stop voice mode";
++  setVoiceStatus("Connecting…");
++
++  ws.onmessage = (event) => {
++    if (typeof event.data === "string") return onVoiceEvent(v, JSON.parse(event.data));
++    v.clipBytes.push(event.data);   // binary = a chunk of the current clip
++  };
++  ws.onclose = () => stopVoice(false);
++  ws.onerror = () => addBubble("assistant", "Voice connection failed.", "error");
++}
++
++function playClip(v) {
++  let total = 0;
++  for (const c of v.clipBytes) total += c.byteLength;
++  const bytes = new Uint8Array(total);
++  let off = 0;
++  for (const c of v.clipBytes) { bytes.set(new Uint8Array(c), off); off += c.byteLength; }
++  v.clipBytes = [];
++
++  const pcm = new Int16Array(bytes.buffer, 0, Math.floor(bytes.byteLength / 2));
++  if (!pcm.length) return;
++
++  const buffer = v.ctx.createBuffer(1, pcm.length, v.clipRate);
++  const out = buffer.getChannelData(0);
++  for (let i = 0; i < pcm.length; i++) out[i] = pcm[i] / 32768;
++
++  const src = v.ctx.createBufferSource();
++  src.buffer = buffer;
++  src.connect(v.ctx.destination);
++  const startAt = Math.max(v.ctx.currentTime + 0.05, v.playEnd);
++  src.start(startAt);
++  v.playEnd = startAt + buffer.duration;
++}
++
++function onVoiceEvent(v, msg) {
++  switch (msg.type) {
++    case "voice_ready":
++      setVoiceStatus("Listening…");
++      break;
++
++    case "turn":
++      setVoiceStatus("Assistant is speaking…");
++      break;
++
++    case "tts_start":
++      v.clipRate = msg.sample_rate || 24000;
++      v.clipBytes = [];
++      break;
++
++    case "tts_end":
++      playClip(v);
++      break;
++
++    case "turn_playback_end": {
++      // Every clip of the turn has been received; confirm once it has played.
++      clearTimeout(v.ackTimer);
++      const wait = Math.max(0, v.playEnd - v.ctx.currentTime) * 1000 + 150;
++      v.ackTimer = setTimeout(() => {
++        if (v.ws.readyState === 1) v.ws.send(JSON.stringify({ type: "playback_done" }));
++        setVoiceStatus("Listening…");
++      }, wait);
++      break;
++    }
++
++    case "speech_started":
++      setVoiceStatus("Hearing you…");
++      break;
++
++    case "speech_ended":
++      setVoiceStatus("Transcribing…");
++      break;
++
++    case "transcript":
++      if (msg.text) addBubble("user", msg.text);
++      setVoiceStatus("Thinking…");
++      setTyping(true);
++      break;
++
++    case "assistant":
++      setTyping(false);
++      addBubble("assistant", msg.text);
++      renderQuick(msg.quick_replies);
++      renderDone(msg);
++      break;
++
++    case "conversation_complete":
++      renderDone({ done: true, room_graph: msg.room_graph });
++      break;
++
++    case "voice_ended":
++      v.closing = true;
++      break;
++
++    case "error":
++      setTyping(false);
++      addBubble("assistant", `Voice ${msg.stage || "error"}: ${msg.message}`, "error");
++      setVoiceStatus("Listening…");
++      break;
++  }
++}
++
++function stopVoice(notifyServer = true) {
++  const v = voice;
++  if (!v) return;
++  voice = null;
++
++  clearTimeout(v.ackTimer);
++  setTyping(false);
++
++  try { if (notifyServer && v.ws.readyState === 1) v.ws.send(JSON.stringify({ type: "end" })); } catch (_) {}
++  try { v.ws.close(); } catch (_) {}
++  try { v.worklet.disconnect(); } catch (_) {}
++  v.stream.getTracks().forEach((t) => t.stop());
++  // Let a goodbye line that is still playing finish before closing the audio.
++  const tail = Math.max(0, v.playEnd - v.ctx.currentTime) * 1000;
++  setTimeout(() => v.ctx.close().catch(() => {}), tail + 200);
++
++  waveBtn.classList.remove("on");
++  waveBtn.title = "Voice mode";
++  setVoiceStatus("");
++}
++
++waveBtn.onclick = () => (voice ? stopVoice() : startVoice());
++$("newChat").addEventListener("click", () => stopVoice());
++
+ sessionId ? restoreSession() : startSession();
+ </script>
+ </body>

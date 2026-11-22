@@ -1,38 +1,71 @@
 """
 Text chat API for the floor plan agent.
 
-Put this file at  Backend/api/app.py
-      store.py at Backend/api/store.py
-      chat.html at Backend/static/chat.html
-
-Run:  uvicorn Backend.api.app:app --reload
+Run (from the repo root):  uvicorn backend.main:app --reload
 Open: http://localhost:8000
 
-Voice (dictation, read aloud, voice mode) is not here yet. When the
-speech models are chosen, they plug in as extra endpoints that end in
-the same place: set state["transcript"] and call agent_graph.
+Voice mode is a WebSocket on the same chat session:
+
+    ws://localhost:8000/sessions/{session_id}/voice
+
+It uses Cohere for speech-to-text and OmniVoice (Egyptian LoRA) for
+text-to-speech, and ends in the same place as typing: set
+state["transcript"] and call agent_graph. If the voice dependencies are
+not installed, the text chat still works and the voice route is skipped.
 """
 
 import asyncio
 import logging
 import os
 from collections import defaultdict
+from contextlib import asynccontextmanager
 from pathlib import Path
 from typing import Literal
 
-from fastapi import FastAPI, HTTPException
+from fastapi import FastAPI, HTTPException, WebSocket
 from fastapi.responses import FileResponse
 from pydantic import BaseModel, Field
 
+from backend import config
 from backend.agent.graph import agent_graph, manager
 from backend.agent.state import new_state
 from backend.store import SessionStore
 
 logger = logging.getLogger("chat")
 
+# Voice mode needs extra packages (torch, silero-vad, omnivoice, ...).
+# Import them once here so a missing package disables voice, not the app.
+try:
+    from backend.websocket.handler import make_voice_endpoint
+
+    VOICE_ENABLED = True
+except ImportError as exc:
+    make_voice_endpoint = None
+    VOICE_ENABLED = False
+    VOICE_DISABLED_REASON = str(exc)
+    logger.warning("Voice mode disabled (missing dependency): %s", exc)
+
 CHAT_PAGE = Path(__file__).resolve().parents[1] / "frontend" / "index.html"
 
-app = FastAPI(title="Floor plan assistant")
+
+@asynccontextmanager
+async def lifespan(_app: FastAPI):
+    """Warm the TTS model in the background so the first voice session is fast."""
+
+    preload_task = None
+
+    if VOICE_ENABLED and config.TTS_PRELOAD:
+        from backend import tts_plugin
+
+        preload_task = asyncio.create_task(tts_plugin.preload())
+
+    yield
+
+    if preload_task is not None and not preload_task.done():
+        preload_task.cancel()
+
+
+app = FastAPI(title="Floor plan assistant", lifespan=lifespan)
 store = SessionStore(os.getenv("CHAT_DB_PATH", "chat.db"))
 
 # One turn at a time per chat: a double-click or two tabs must not
@@ -226,3 +259,42 @@ async def send_message(session_id: str, body: SendMessage):
         _store_reply(session_id, reply)
 
     return reply
+
+
+# ============================================================
+# Voice mode
+# ============================================================
+# Same lock as the text endpoint, so a typed message and a spoken one
+# can never run two graph calls on the same state.
+
+if VOICE_ENABLED:
+    app.add_api_websocket_route(
+        "/sessions/{session_id}/voice",
+        make_voice_endpoint(store, lambda sid: _locks[sid], build_reply),
+    )
+
+else:
+
+    async def _voice_unavailable(websocket: WebSocket):
+        """
+        Without this route the browser only sees a bare "403 Forbidden".
+        Tell it what is actually wrong, so the chat page can show it.
+        """
+
+        await websocket.accept()
+
+        await websocket.send_json(
+            {
+                "type": "error",
+                "stage": "setup",
+                "message": (
+                    f"Voice mode is not available on the server ({VOICE_DISABLED_REASON}). "
+                    "Install backend/requirements-voice.txt in the environment that runs "
+                    "uvicorn, then restart it."
+                ),
+            }
+        )
+
+        await websocket.close(code=1011)
+
+    app.add_api_websocket_route("/sessions/{session_id}/voice", _voice_unavailable)

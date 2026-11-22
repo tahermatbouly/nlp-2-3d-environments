@@ -4,7 +4,8 @@ import wave
 from pathlib import Path
 
 
-RECORDINGS_DIR = Path("Backend/data/recordings")
+# Anchored to backend/data so it does not depend on where the server is started.
+RECORDINGS_DIR = Path(__file__).resolve().parents[1] / "data" / "recordings"
 
 
 def _write_wav(
