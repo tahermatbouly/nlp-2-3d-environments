@@ -47,3 +47,27 @@ def test_notebook_starts_the_embedded_api_module():
 
     assert len(start_cells) == 1
     assert '"api:app"' in start_cells[0]
+
+
+def test_private_adapter_needs_a_hugging_face_token():
+    cells = _code_cells()
+
+    settings = [c for c in cells if c.startswith("# Settings")]
+    start = [c for c in cells if "uvicorn" in c and "Popen" in c]
+
+    assert len(settings) == 1 and len(start) == 1
+    assert 'userdata.get("HF_TOKEN")' in settings[0]
+    assert 'server_env["HF_TOKEN"] = HF_TOKEN' in start[0]
+    assert "huggingface.co/api/models/" in start[0], "access check before the long model load is missing"
+
+
+def test_short_text_boost_reaches_the_server_and_can_be_listened_to():
+    cells = _code_cells()
+
+    settings = [c for c in cells if c.startswith("# Settings")][0]
+    start = [c for c in cells if "uvicorn" in c and "Popen" in c][0]
+    listening = [c for c in cells if "SHORT_PHRASES" in c]
+
+    assert "SHORT_TEXT_BOOST = " in settings
+    assert '"TTS_SHORT_TEXT_BOOST": str(SHORT_TEXT_BOOST)' in start
+    assert len(listening) == 1 and '"short_boost": keep' in listening[0]

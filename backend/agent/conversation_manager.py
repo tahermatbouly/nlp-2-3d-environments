@@ -531,12 +531,52 @@ class ConversationManager:
 
         ids = self.room_ids(req, resolved)
 
-        if not ids:
-            return ""
+        if ids:
+            return "\n".join(
+                f"- {rid} ({self.room_label(req, rid, lang)})" for rid in ids
+            )
 
-        return "\n".join(
-            f"- {rid} ({self.room_label(req, rid, lang)})" for rid in ids
-        )
+        # The room set is not final, but the user may already say where the
+        # front door opens ("the reception"). Offer the rooms that will
+        # almost certainly exist so that answer can be kept, not lost.
+        lines = [
+            "(The room set is NOT final yet: use these ids ONLY for "
+            "entrance_room and leave every other room field null.)"
+        ]
+
+        for rid in self.room_choice_ids(req, resolved):
+            lines.append(f"- {rid} ({self._room_type_label(rid, lang)})")
+
+        return "\n".join(lines)
+
+    # Rooms a front door can open onto before the room set is final.
+    _EARLY_ENTRANCE_ROOMS = ("living", "kitchen", "dining")
+
+    def possible_room_ids(self, req: dict) -> list[str]:
+        """Rooms that exist now, plus the ones that may still be added."""
+
+        ids = [r["id"] for r in self.rooms(req)]
+
+        for rid in self._EARLY_ENTRANCE_ROOMS:
+            if rid not in ids:
+                ids.append(rid)
+
+        return ids
+
+    def room_choice_ids(self, req: dict, resolved: list[str]) -> list[str]:
+        """Valid answers for a field that picks one room (the entrance)."""
+
+        if self.rooms_known(req, resolved):
+            return self.room_ids(req, resolved)
+
+        return self.possible_room_ids(req)
+
+    def _room_type_label(self, room_id: str, lang: str) -> str:
+
+        room_type = room_id.rsplit("_", 1)[0] if room_id[-1:].isdigit() else room_id
+        info = self.room_types.get(room_type)
+
+        return self.text(info["name"], lang) if info else room_id
 
     def entrance_room(self, req: dict) -> str:
 
@@ -560,6 +600,26 @@ class ConversationManager:
 
         return bedrooms[0] if bedrooms else "kitchen"
 
+    def _conditions_contradicted(self, slot: dict, req: dict, resolved: list[str]) -> bool:
+        """
+        True when an answer we already have rules this slot out. A condition
+        whose own answer is still unknown says nothing yet, so it is skipped:
+        one definite "no" is enough, because the conditions are all required.
+        """
+
+        for cond in slot.get("ask_when", []):
+
+            sid = cond["slot"]
+
+            if sid != "rooms_known" and cond["op"] != "resolved":
+                if req.get(sid) is None and sid not in resolved:
+                    continue
+
+            if not self.conditions_met({"ask_when": [cond]}, req, resolved, values_only=True):
+                return True
+
+        return False
+
     def reconcile(self, req: dict, resolved: list[str], assumed: list[str]) -> None:
         """
         After any change, drop answers that point at rooms that no
@@ -581,6 +641,11 @@ class ConversationManager:
         # question after going down to one bedroom, the balcony count
         # after removing the balcony. Only slots we ask about or filled
         # by default are pruned, so details the user volunteered stay.
+        # A detail the user volunteered before the question it depends on
+        # ("the master bedroom has its own bathroom", said before the
+        # bedroom count) must survive until that question is answered.
+        # Only then can it be judged: kept if it still applies, dropped
+        # if it does not. Values filled in by default are always pruned.
         for _ in range(3):
 
             stale = [
@@ -588,8 +653,10 @@ class ConversationManager:
                 for slot in self.slots
                 if slot["id"] in resolved
                 and slot["type"] != "edge_list"
-                and (self._is_askable(slot) or slot["id"] in assumed)
-                and not self.conditions_met(slot, req, resolved, values_only=True)
+                and (
+                    (slot["id"] in assumed and not self.conditions_met(slot, req, resolved, values_only=True))
+                    or (self._is_askable(slot) and self._conditions_contradicted(slot, req, resolved))
+                )
             ]
 
             if not stale:
@@ -611,7 +678,13 @@ class ConversationManager:
 
         entrance = req.get("entrance_room")
 
-        if entrance is not None and entrance not in ids:
+        # Before the room set is final the entrance only has to be a room
+        # that can exist; once it is final it must be one that does.
+        valid_entrances = (
+            ids if self.rooms_known(req, resolved) else set(self.possible_room_ids(req))
+        )
+
+        if entrance is not None and entrance not in valid_entrances:
             unresolve("entrance_room")
 
         if req.get("bedroom_access") is not None and (
@@ -1099,7 +1172,7 @@ class ConversationManager:
                     if "{" not in text:
                         items.append((f"{prefix}__{slot['id']}__{lang}", text))
 
-        for key in ("greeting", "joiner", "completion", "cannot_continue"):
+        for key in ("greeting", "joiner", "completion", "cannot_continue", "revisit"):
 
             if key in self.messages:
                 items.append((f"msg__{key}__{lang}", self.text(self.messages[key], lang)))

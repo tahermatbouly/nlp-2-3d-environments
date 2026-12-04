@@ -44,6 +44,7 @@ from pathlib import Path
 import numpy as np
 
 from backend import config
+from backend.tts_text import CACHE_TAG, prepare_for_tts
 
 logger = logging.getLogger("tts")
 
@@ -316,10 +317,17 @@ def _speaker_id() -> str:
     return f"omnivoice-masri-{h.hexdigest()[:8]}"
 
 
+def _with_text_tag(speaker: str) -> str:
+    """Clips made from cleaned text must never be mixed with clips from raw text."""
+
+    return f"{speaker}-{CACHE_TAG}" if config.TTS_TEXT_PREP else speaker
+
+
 class OmniVoiceTTS:
 
     def __init__(self):
-        self.speaker = _remote_speaker_id() if _remote_enabled() else _speaker_id()
+        base = _remote_speaker_id() if _remote_enabled() else _speaker_id()
+        self.speaker = _with_text_tag(base)
 
     async def synthesize(self, text: str) -> tuple[bytes, int]:
         """Text in, (PCM16 mono bytes, sample_rate) out. ("", 0) for empty text."""
@@ -329,9 +337,14 @@ class OmniVoiceTTS:
         if not text:
             return b"", 0
 
+        spoken = prepare_for_tts(text) if config.TTS_TEXT_PREP else text
+
+        if spoken != text:
+            logger.info("[TTS] Text prepared: %r -> %r", text[:90], spoken[:90])
+
         loop = asyncio.get_running_loop()
 
         if _remote_enabled():
-            return await loop.run_in_executor(None, _remote_synthesize_blocking, text)
+            return await loop.run_in_executor(None, _remote_synthesize_blocking, spoken)
 
-        return await loop.run_in_executor(_executor, _generate_blocking, text)
+        return await loop.run_in_executor(_executor, _generate_blocking, spoken)

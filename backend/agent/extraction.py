@@ -9,6 +9,7 @@ from pydantic import BaseModel, Field, create_model
 
 from backend import config
 from backend.agent.conversation_manager import normalize_digits
+from backend.agent.room_aliases import normalize_room_word
 
 
 # ============================================================
@@ -174,6 +175,42 @@ def _build_intent_tool(intents: list[dict]) -> StructuredTool | None:
     )
 
 
+def _build_revisit_tool(fields: list[dict]) -> StructuredTool | None:
+    """
+    "Let's go back to the bedrooms": the user wants to change something
+    they already answered but has not said the new value yet.
+    """
+
+    if not fields:
+        return None
+
+    ids = tuple(f["id"] for f in fields)
+
+    GoBackModel = create_model(
+        "GoBack",
+        field=(
+            Literal[ids],
+            Field(..., description="The field the user wants to go back to and change."),
+        ),
+    )
+
+    def go_back(field: str):
+        return {"field": field}
+
+    return StructuredTool.from_function(
+        func=go_back,
+        name="go_back",
+        description=(
+            "Call this when the user wants to GO BACK to something and "
+            "change it, but did NOT say the new value yet (for example "
+            "'ممكن نرجع نعدل في غرف النوم' or 'let's go back to the "
+            "kitchen'). If they also say the new value, call "
+            "update_requirements instead. Never call it for a normal answer."
+        ),
+        args_schema=GoBackModel,
+    )
+
+
 def _describe_intents(intents: list[dict]) -> str:
 
     return "\n".join(
@@ -201,23 +238,34 @@ description of the apartment):
 
 {current_fields}
 
-Decide exactly ONE of three things:
+Decide exactly ONE of four things:
 
 1. The user gave information about the apartment
    -> call update_requirements with EVERY field they clearly stated,
       current and later ones. Leave everything else null.
 2. The user said something else that matches one of the known
    situations below -> call match_intent
-3. Neither clearly applies -> call NOTHING
+3. The user wants to GO BACK to something they said earlier and change
+   it, but did NOT say the new value ("ممكن نرجع نعدل في غرف النوم",
+   "خلينا نرجع للمطبخ", "let's go back to the bathrooms")
+   -> call go_back with that field (only if go_back is available)
+4. None of these clearly applies -> call NOTHING
 
-Never call both tools. Never guess a value that was not said.
+Never call more than one tool. Never guess a value that was not said.
+If the user says the new value too ("خليها ٣ أوض نوم"), that is a
+change: call update_requirements, not go_back.
 
 ALL FIELDS YOU MAY FILL THIS TURN:
 
 {fields}
 
-KNOWN ROOMS (valid room ids for connection and room-choice fields;
-empty means the room set is not final, so leave those fields null):
+FIELDS THE USER CAN GO BACK TO (for go_back):
+
+{revisit_fields}
+
+KNOWN ROOMS (valid room ids for connection and room-choice fields. A note
+says when the room set is not final: then ONLY entrance_room may be filled,
+using an id from the list, and connection fields stay null):
 
 {rooms}
 
@@ -247,6 +295,10 @@ RULES:
   empty list, which is different from not mentioning extras.
 - A family size does NOT tell you the number of bedrooms. Do not
   derive one from the other.
+- Where the front door leads ("الباب الرئيسي يفتح على الريسبشن", "ندخل على
+  المطبخ", "the entrance opens onto the living room") answers entrance_room,
+  even when the current question is about something else. Write the room
+  id from KNOWN ROOMS (ريسبشن / صالة / ليفينج = living), never the user's word.
 - For room connections use only the ids under KNOWN ROOMS. "open"
   or "من غير باب" = open_passage.
 - Fields marked ALREADY ANSWERED hold what the user said earlier.
@@ -279,19 +331,27 @@ async def process_turn(
     rooms_context: str = "",
     room_ids: list[str] | None = None,
     current_values: dict | None = None,
+    revisit_fields: list[dict] | None = None,
+    choice_ids: list[str] | None = None,
 ) -> dict:
     """
-    One LLM call, three possible outcomes:
+    One LLM call, four possible outcomes:
 
         {"kind": "answer", "updates": {...}, "use_default_for": [...]}
         {"kind": "intent", "intent_id": "..."}
+        {"kind": "revisit", "field": "..."}     (only if revisit_fields given)
         {"kind": "none"}
     """
 
     update_tool = _build_update_tool(slots)
     intent_tool = _build_intent_tool(intents)
+    revisit_tool = _build_revisit_tool(revisit_fields or [])
 
-    tools = [update_tool] + ([intent_tool] if intent_tool else [])
+    tools = (
+        [update_tool]
+        + ([intent_tool] if intent_tool else [])
+        + ([revisit_tool] if revisit_tool else [])
+    )
 
     prompt = TURN_PROMPT.format(
         question=question_text,
@@ -299,6 +359,9 @@ async def process_turn(
         fields=_describe_slots(slots, current_values),
         rooms=rooms_context or "(not final yet)",
         intents=_describe_intents(intents) or "(none)",
+        revisit_fields=(
+            _describe_slots(revisit_fields or [], current_values) or "(go_back is not available now)"
+        ),
         transcript=transcript,
     )
 
@@ -317,13 +380,30 @@ async def process_turn(
 
         if tool_call["name"] == "update_requirements":
 
-            updates = _clean_updates(args, slots, set(room_ids or []))
+            updates = _clean_updates(
+                args,
+                slots,
+                set(room_ids or []),
+                None if choice_ids is None else set(choice_ids),
+            )
 
             allowed = {s["id"] for s in slots}
             defaults = [d for d in (args.get("use_default_for") or []) if d in allowed]
 
             if updates or defaults:
                 return {"kind": "answer", "updates": updates, "use_default_for": defaults}
+
+    # Checked last, so a real answer or an intent in the same reply wins.
+    allowed_revisit = {f["id"] for f in (revisit_fields or [])}
+
+    for tool_call in response.tool_calls or []:
+
+        if tool_call["name"] == "go_back":
+
+            field = (tool_call.get("args") or {}).get("field")
+
+            if field in allowed_revisit:
+                return {"kind": "revisit", "field": field}
 
     return {"kind": "none"}
 
@@ -332,7 +412,7 @@ async def process_turn(
 # Cleaning: never trust the model's output blindly
 # ============================================================
 
-def _clean_updates(args: dict, slots: list[dict], room_ids: set[str]) -> dict:
+def _clean_updates(args: dict, slots: list[dict], room_ids: set[str], choice_ids: set[str] | None = None) -> dict:
 
     by_id = {s["id"]: s for s in slots}
     updates = {}
@@ -344,7 +424,7 @@ def _clean_updates(args: dict, slots: list[dict], room_ids: set[str]) -> dict:
         if slot is None or value is None:
             continue
 
-        cleaned = _clean_value(slot, value, room_ids)
+        cleaned = _clean_value(slot, value, room_ids, room_ids if choice_ids is None else choice_ids)
 
         if cleaned is not None:
             updates[sid] = cleaned
@@ -352,7 +432,7 @@ def _clean_updates(args: dict, slots: list[dict], room_ids: set[str]) -> dict:
     return updates
 
 
-def _clean_value(slot: dict, value, room_ids: set[str]):
+def _clean_value(slot: dict, value, room_ids: set[str], choice_ids: set[str] | None = None):
 
     kind = slot["type"]
 
@@ -382,7 +462,16 @@ def _clean_value(slot: dict, value, room_ids: set[str]):
         if options:
             return text if text in options else None
 
-        return text if text in room_ids else None
+        # A field that picks one room (the entrance): a room id, or the
+        # word the user used for one ("الريسبشن" -> "living").
+        choices = room_ids if choice_ids is None else choice_ids
+
+        if text in choices:
+            return text
+
+        mapped = normalize_room_word(text)
+
+        return mapped if mapped in choices else None
 
     if kind == "multi_enum":
 

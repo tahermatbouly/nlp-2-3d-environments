@@ -103,6 +103,11 @@ TTS_REMOTE_URL = os.getenv("TTS_REMOTE_URL", "").strip().rstrip("/")
 TTS_REMOTE_TOKEN = os.getenv("TTS_REMOTE_TOKEN", "").strip()
 TTS_REMOTE_TIMEOUT = float(os.getenv("TTS_REMOTE_TIMEOUT", "60"))
 
+# Clean the text before it is spoken: numbers become Egyptian words,
+# vowel marks / brackets / quotes / colons are dropped (see backend/tts_text.py).
+# Only the spoken text changes; the chat on screen does not.
+TTS_TEXT_PREP = os.getenv("TTS_TEXT_PREP", "1") == "1"
+
 # One fixed reference voice keeps every clip (and the on-disk cache)
 # sounding like the same speaker. Use a clean 3-10 second Egyptian
 # Arabic clip and its exact transcript. Without a reference the model

@@ -1,0 +1,132 @@
+diff --git a/backend/agent/conversation_manager.py b/backend/agent/conversation_manager.py
+index 2b8ed76..c974690 100644
+--- a/backend/agent/conversation_manager.py
++++ b/backend/agent/conversation_manager.py
+@@ -78,7 +78,9 @@ class ConversationManager:
+         self.intents = config.get("intents", [])
+         self._intents_by_id = {i["id"]: i for i in self.intents}
+ 
+-        self.max_questions_per_turn = self.policy.get("max_questions_per_turn", 2)
++        # One question per turn, always: two questions in one prompt made users
++        # answer only one of them, and the other was asked again.
++        self.max_questions_per_turn = 1
+         self.max_reprompts = self.policy.get("max_reprompts_per_slot", 2)
+         self._optional_to_ask = set(self.policy.get("optional_slots_to_ask", []))
+ 
+@@ -511,11 +513,17 @@ class ConversationManager:
+ 
+         return room_id
+ 
+-    def room_ids(self, req: dict, resolved: list[str]) -> list[str]:
++    def room_ids(self, req: dict, resolved: list[str], provisional: bool = False) -> list[str]:
+         """Valid room ids for connection answers. Empty until the room
+-        set is final, so the LLM can't connect rooms that don't exist."""
++        set is final, so the LLM can't connect rooms that don't exist.
+ 
+-        if not self.rooms_known(req, resolved):
++        provisional=True returns the rooms known so far even if the set
++        is not final, so something the user volunteers early (\"the door
++        opens into the living room\") is kept instead of dropped. Answers
++        about rooms that turn out not to exist are pruned by reconcile().
++        """
++
++        if not provisional and not self.rooms_known(req, resolved):
+             return []
+ 
+         return [r["id"] for r in self.rooms(req)]
+@@ -526,10 +534,12 @@ class ConversationManager:
+             self.room_label(req, r["id"], lang) for r in self.rooms(req)
+         )
+ 
+-    def rooms_context(self, req: dict, resolved: list[str], lang: str) -> str:
++    def rooms_context(
++        self, req: dict, resolved: list[str], lang: str, provisional: bool = False
++    ) -> str:
+         """KNOWN ROOMS block for the extraction prompt."""
+ 
+-        ids = self.room_ids(req, resolved)
++        ids = self.room_ids(req, resolved, provisional)
+ 
+         if not ids:
+             return ""
+diff --git a/backend/agent/extraction.py b/backend/agent/extraction.py
+index 646fd58..34d6b6c 100644
+--- a/backend/agent/extraction.py
++++ b/backend/agent/extraction.py
+@@ -216,8 +216,9 @@ ALL FIELDS YOU MAY FILL THIS TURN:
+ 
+ {fields}
+ 
+-KNOWN ROOMS (valid room ids for connection and room-choice fields;
+-empty means the room set is not final, so leave those fields null):
++KNOWN ROOMS (valid room ids for connection and room-choice fields. The
++list may still grow, but anything the user says about these rooms must
++be captured NOW, even if it answers a later question):
+ 
+ {rooms}
+ 
+@@ -249,6 +250,16 @@ RULES:
+   derive one from the other.
+ - For room connections use only the ids under KNOWN ROOMS. "open"
+   or "من غير باب" = open_passage.
++- Capture everything the user states, even when it answers a question
++  that has not been asked yet. Examples: "the front door opens into
++  the living room" -> entrance_room = living (and has_living_room =
++  true). The user describes how rooms link in their own words (for
++  example "connect the bathrooms to the bedrooms with a hallway and put
++  the kitchen and reception at the end") -> connections_mode = manual,
++  bedroom_access = hallway when a hallway is mentioned, plus
++  room_connections for every pair of known rooms they name.
++- A short "no" / "لا" / "yes" / "أيوه" answers ONLY the single current
++  question; fill that one field and nothing else.
+ - Fields marked ALREADY ANSWERED hold what the user said earlier.
+   Only set one of them when the user clearly changes their mind
+   ("actually add a living room", "make it 2 bathrooms", "no balcony
+diff --git a/backend/agent/graph.py b/backend/agent/graph.py
+index c88cb16..a77e137 100644
+--- a/backend/agent/graph.py
++++ b/backend/agent/graph.py
+@@ -405,8 +405,8 @@ async def process_answer(state: AgentState) -> AgentState:
+         current_slots=current_slots,
+         intents=manager.intents,
+         transcript=transcript,
+-        rooms_context=manager.rooms_context(requirements, resolved, lang),
+-        room_ids=manager.room_ids(requirements, resolved),
++        rooms_context=manager.rooms_context(requirements, resolved, lang, provisional=True),
++        room_ids=manager.room_ids(requirements, resolved, provisional=True),
+         current_values={
+             sid: requirements[sid]
+             for sid in resolved
+diff --git a/backend/agent/questions.json b/backend/agent/questions.json
+index 070fb61..fba64ae 100644
+--- a/backend/agent/questions.json
++++ b/backend/agent/questions.json
+@@ -69,7 +69,7 @@
+   ],
+ 
+   "policy": {
+-    "max_questions_per_turn": 2,
++    "max_questions_per_turn": 1,
+     "ask_order": ["basics", "rooms", "kitchen_living", "extras", "connections"],
+     "optional_slots_to_ask": ["total_area_m2", "master_has_ensuite", "extra_rooms"],
+     "on_user_says_you_decide": "use_default_and_mark_assumed",
+@@ -294,7 +294,7 @@
+       "default": [],
+       "ask_when": [],
+       "question": {
+-        "en": "Do you want any extra spaces: a balcony, a dining room, storage, or a laundry area?",
++        "en": "Do you want any extra spaces, such as a balcony, a dining room, storage, or a laundry area?",
+         "ar_eg": "عايز مساحات زيادة: بلكونة، أوضة سفرة، مخزن، ولا غسيل؟"
+       },
+       "extraction_hints": {
+@@ -314,8 +314,8 @@
+         { "slot": "extra_rooms", "op": "contains", "value": "balcony" }
+       ],
+       "question": {
+-        "en": "How many balconies, and which room should each one open from?",
+-        "ar_eg": "كام بلكونة، وكل واحدة تفتح على أنهي أوضة؟"
++        "en": "How many balconies do you want?",
++        "ar_eg": "عايز كام بلكونة؟"
+       }
+     },
+     {

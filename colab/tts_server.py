@@ -15,9 +15,16 @@ Endpoints
 Auth is a shared secret: "Authorization: Bearer <TTS_TOKEN>". The tunnel
 URL is public, so the token is what keeps strangers from using your GPU.
 
+Short phrases: OmniVoice plans each clip's length up front from the text.
+For very short text ("حاضر.", "وكمان،") it deliberately plans much MORE time
+than the words need (up to 2-3x), and the model fills the extra time with
+stretched sounds or words that are not in the text. TTS_SHORT_TEXT_BOOST
+says how much of that lengthening to keep: 1.0 = OmniVoice's default,
+0.0 = none. POST /synthesize can override it per request ("short_boost").
+
 Everything is configured with environment variables (the notebook sets
 them): TTS_TOKEN (required), TTS_BASE_MODEL, TTS_ADAPTER, TTS_REF_AUDIO,
-TTS_REF_TEXT, TTS_LANGUAGE, TTS_NUM_STEP, TTS_SPEED.
+TTS_REF_TEXT, TTS_LANGUAGE, TTS_NUM_STEP, TTS_SPEED, TTS_SHORT_TEXT_BOOST.
 """
 
 import hashlib
@@ -43,6 +50,7 @@ REF_TEXT = os.getenv("TTS_REF_TEXT", "")
 LANGUAGE = os.getenv("TTS_LANGUAGE", "").strip() or None
 NUM_STEP = int(os.getenv("TTS_NUM_STEP", "32"))
 SPEED = float(os.getenv("TTS_SPEED", "1.0"))
+SHORT_TEXT_BOOST = min(1.0, max(0.0, float(os.getenv("TTS_SHORT_TEXT_BOOST", "0.5"))))
 TOKEN = os.getenv("TTS_TOKEN", "")
 
 if not TOKEN:
@@ -56,7 +64,7 @@ _gpu_lock = threading.Lock()
 
 
 def _speaker_id() -> str:
-    """Same recipe as backend/tts_plugin.py, so cache names match local runs."""
+    """Names the voice AND how it is produced: any change gives different cached clips."""
 
     h = hashlib.sha256()
 
@@ -64,6 +72,7 @@ def _speaker_id() -> str:
     h.update((REF_TEXT or "").encode())
     h.update((LANGUAGE or "").encode())
     h.update(str(SPEED).encode())
+    h.update(str(SHORT_TEXT_BOOST).encode())
 
     if REF_AUDIO and Path(REF_AUDIO).is_file():
         h.update(Path(REF_AUDIO).read_bytes())
@@ -125,7 +134,59 @@ def _load() -> None:
     logger.info("Ready | speaker=%s | sample_rate=%s", _state["speaker"], model.sampling_rate)
 
 
-def _generate(text: str) -> tuple[bytes, int]:
+def short_text_speed(estimator, ref_text, ref_tokens, text, keep) -> float:
+    """
+    The `speed` that takes back part of OmniVoice's extra time for short text.
+
+    OmniVoice plans  est = estimate / speed  tokens for a clip. For text
+    whose natural length is under about 2 s it inflates `estimate` (a
+    power-curve boost). Returns 1.0 when nothing should change, otherwise
+    a speed above 1.0:
+
+        keep = 1.0 -> 1.0               (OmniVoice's own behaviour)
+        keep = 0.0 -> boost removed     (planned length = natural length)
+    """
+
+    if estimator is None or keep >= 1.0 or not ref_text or not ref_tokens:
+        return 1.0
+
+    ref_weight = estimator.calculate_total_weight(ref_text)
+    target_weight = estimator.calculate_total_weight(text)
+
+    if ref_weight <= 0 or target_weight <= 0:
+        return 1.0
+
+    natural = target_weight / (ref_weight / ref_tokens)
+    planned = estimator.estimate_duration(text, ref_text, ref_tokens)
+
+    if natural <= 0 or planned <= natural:
+        return 1.0
+
+    return 1.0 + (planned / natural - 1.0) * (1.0 - keep)
+
+
+def _boost_speed(text: str, keep: float) -> float:
+
+    try:
+        model = _state["model"]
+        prompt = _state["prompt"]
+
+        if prompt is not None:
+            ref_text, ref_tokens = prompt.ref_text, int(prompt.ref_audio_tokens.size(-1))
+        else:
+            # OmniVoice's own fallback when there is no reference clip
+            ref_text, ref_tokens = "Nice to meet you.", 25
+
+        return short_text_speed(
+            getattr(model, "duration_estimator", None), ref_text, ref_tokens, text, keep
+        )
+
+    except Exception:
+        logger.exception("Could not work out the short-text speed; using OmniVoice's default")
+        return 1.0
+
+
+def _generate(text: str, short_boost: float | None = None) -> tuple[bytes, int]:
 
     model = _state["model"]
 
@@ -137,8 +198,11 @@ def _generate(text: str) -> tuple[bytes, int]:
     if LANGUAGE:
         kwargs["language"] = LANGUAGE
 
-    if SPEED != 1.0:
-        kwargs["speed"] = SPEED
+    keep = SHORT_TEXT_BOOST if short_boost is None else short_boost
+    speed = SPEED * _boost_speed(text, keep)
+
+    if abs(speed - 1.0) > 1e-3:
+        kwargs["speed"] = speed
 
     with _gpu_lock, torch.inference_mode():
         audios = model.generate(**kwargs)
@@ -179,8 +243,28 @@ def _check_auth(authorization: str | None) -> None:
         raise HTTPException(401, "Invalid or missing token.")
 
 
+def _require_model() -> None:
+    """503 while loading; a clear 500 with the real reason if loading failed."""
+
+    if _state["model"] is not None:
+        return
+
+    if _state["error"]:
+        raise HTTPException(
+            500,
+            f"The model failed to load on this server: {_state['error']} "
+            "(see omnivoice_server.log in Colab).",
+        )
+
+    raise HTTPException(503, "Model is still loading.")
+
+
 class SynthRequest(BaseModel):
     text: str = Field(..., min_length=1, max_length=2000)
+
+    # How much of OmniVoice's short-text lengthening to keep, 0.0 to 1.0.
+    # Leave it out to use the server's TTS_SHORT_TEXT_BOOST.
+    short_boost: float | None = Field(default=None, ge=0.0, le=1.0)
 
 
 @app.get("/health")
@@ -198,13 +282,13 @@ def info(authorization: str | None = Header(default=None)):
 
     _check_auth(authorization)
 
-    if _state["model"] is None:
-        raise HTTPException(503, "Model is still loading.")
+    _require_model()
 
     return {
         "speaker": _state["speaker"],
         "sample_rate": int(_state["model"].sampling_rate),
         "device": _state["device"],
+        "short_text_boost": SHORT_TEXT_BOOST,
     }
 
 
@@ -213,15 +297,14 @@ def synthesize(req: SynthRequest, authorization: str | None = Header(default=Non
 
     _check_auth(authorization)
 
-    if _state["model"] is None:
-        raise HTTPException(503, "Model is still loading.")
+    _require_model()
 
     text = req.text.strip()
 
     if not text:
         raise HTTPException(422, "Text is empty.")
 
-    pcm16, sample_rate = _generate(text)
+    pcm16, sample_rate = _generate(text, req.short_boost)
 
     return Response(
         content=pcm16,

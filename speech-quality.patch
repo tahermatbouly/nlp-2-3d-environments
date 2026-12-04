@@ -1,0 +1,1192 @@
+diff --git a/backend/config.py b/backend/config.py
+index 8db99a2f..2000499a 100644
+--- a/backend/config.py
++++ b/backend/config.py
+@@ -103,6 +103,11 @@ TTS_REMOTE_URL = os.getenv("TTS_REMOTE_URL", "").strip().rstrip("/")
+ TTS_REMOTE_TOKEN = os.getenv("TTS_REMOTE_TOKEN", "").strip()
+ TTS_REMOTE_TIMEOUT = float(os.getenv("TTS_REMOTE_TIMEOUT", "60"))
+ 
++# Clean the text before it is spoken: numbers become Egyptian words,
++# vowel marks / brackets / quotes / colons are dropped (see backend/tts_text.py).
++# Only the spoken text changes; the chat on screen does not.
++TTS_TEXT_PREP = os.getenv("TTS_TEXT_PREP", "1") == "1"
++
+ # One fixed reference voice keeps every clip (and the on-disk cache)
+ # sounding like the same speaker. Use a clean 3-10 second Egyptian
+ # Arabic clip and its exact transcript. Without a reference the model
+diff --git a/backend/tests/test_colab_notebook.py b/backend/tests/test_colab_notebook.py
+index 6fbb13ec..4154eb32 100644
+--- a/backend/tests/test_colab_notebook.py
++++ b/backend/tests/test_colab_notebook.py
+@@ -47,3 +47,27 @@ def test_notebook_starts_the_embedded_api_module():
+ 
+     assert len(start_cells) == 1
+     assert '"api:app"' in start_cells[0]
++
++
++def test_private_adapter_needs_a_hugging_face_token():
++    cells = _code_cells()
++
++    settings = [c for c in cells if c.startswith("# Settings")]
++    start = [c for c in cells if "uvicorn" in c and "Popen" in c]
++
++    assert len(settings) == 1 and len(start) == 1
++    assert 'userdata.get("HF_TOKEN")' in settings[0]
++    assert 'server_env["HF_TOKEN"] = HF_TOKEN' in start[0]
++    assert "huggingface.co/api/models/" in start[0], "access check before the long model load is missing"
++
++
++def test_short_text_boost_reaches_the_server_and_can_be_listened_to():
++    cells = _code_cells()
++
++    settings = [c for c in cells if c.startswith("# Settings")][0]
++    start = [c for c in cells if "uvicorn" in c and "Popen" in c][0]
++    listening = [c for c in cells if "SHORT_PHRASES" in c]
++
++    assert "SHORT_TEXT_BOOST = " in settings
++    assert '"TTS_SHORT_TEXT_BOOST": str(SHORT_TEXT_BOOST)' in start
++    assert len(listening) == 1 and '"short_boost": keep' in listening[0]
+diff --git a/backend/tests/test_remote_tts.py b/backend/tests/test_remote_tts.py
+index d4d5190b..855546ac 100644
+--- a/backend/tests/test_remote_tts.py
++++ b/backend/tests/test_remote_tts.py
+@@ -61,6 +61,7 @@ sys.modules.update(
+ )
+ 
+ from backend import config, tts_plugin  # noqa: E402
++from backend.tts_text import CACHE_TAG  # noqa: E402
+ 
+ _SERVER_FILE = Path(__file__).resolve().parents[2] / "colab" / "tts_server.py"
+ _spec = importlib.util.spec_from_file_location("tts_server_under_test", _SERVER_FILE)
+@@ -125,7 +126,8 @@ def test_health_needs_no_token(server_url):
+ def test_plugin_gets_audio_and_voice_id_from_the_server(remote):
+     tts = tts_plugin.OmniVoiceTTS()
+ 
+-    assert tts.speaker == tts_server._state["speaker"]
++    # the voice id comes from the server; ".." + tag marks clips made from cleaned text
++    assert tts.speaker == tts_server._state["speaker"] + "-" + CACHE_TAG
+     assert tts.speaker.startswith("omnivoice-masri-")
+ 
+     pcm, rate = asyncio.run(tts.synthesize("أهلاً بيك"))
+@@ -152,8 +154,164 @@ def test_unreachable_server_is_reported_and_never_cached_as_a_voice(monkeypatch)
+ 
+     tts = tts_plugin.OmniVoiceTTS()
+ 
+-    assert tts.speaker == "omnivoice-remote-unknown"
++    assert tts.speaker == "omnivoice-remote-unknown-" + CACHE_TAG
+     assert tts_plugin._remote_speaker is None
+ 
+     with pytest.raises(RuntimeError, match="Cannot reach the TTS server"):
+         asyncio.run(tts.synthesize("مرحبا"))
++
++
++def test_server_reports_a_failed_load_instead_of_saying_still_loading(monkeypatch):
++    from fastapi.testclient import TestClient
++
++    headers = {"Authorization": f"Bearer {tts_server.TOKEN}"}
++    client = TestClient(tts_server.app)  # no "with": the lifespan (model load) is not started
++
++    monkeypatch.setitem(tts_server._state, "model", None)
++
++    monkeypatch.setitem(tts_server._state, "error", None)
++    r = client.post("/synthesize", json={"text": "مرحبا"}, headers=headers)
++    assert r.status_code == 503 and "still loading" in r.json()["detail"]
++
++    monkeypatch.setitem(tts_server._state, "error", "OSError: adapter repo not found")
++    r = client.post("/synthesize", json={"text": "مرحبا"}, headers=headers)
++    assert r.status_code == 500
++    assert "adapter repo not found" in r.json()["detail"]
++    assert "failed to load" in r.json()["detail"]
++
++
++def test_the_server_receives_the_cleaned_text(remote):
++    asyncio.run(tts_plugin.OmniVoiceTTS().synthesize("الميزانية: 2500000 جنيه."))
++
++    assert tts_server._state["model"].last_kwargs["text"] == "الميزانية، مليونين وخمسمية ألف جنيه."
++
++
++def test_text_cleaning_can_be_switched_off(remote, monkeypatch):
++    monkeypatch.setattr(config, "TTS_TEXT_PREP", False)
++
++    tts = tts_plugin.OmniVoiceTTS()
++
++    assert tts.speaker == tts_server._state["speaker"], "no tag when nothing is cleaned"
++
++    asyncio.run(tts.synthesize("المساحة: 120 متر"))
++
++    assert tts_server._state["model"].last_kwargs["text"] == "المساحة: 120 متر"
++
++
++# ---------------- short-text length control ----------------
++
++
++class _Estimator:
++    """OmniVoice's RuleDurationEstimator formula, with a weight of 1 per character."""
++
++    def calculate_total_weight(self, text):
++        return float(len(text))
++
++    def estimate_duration(self, target_text, ref_text, ref_duration, low_threshold=50, boost_strength=3):
++        est = self.calculate_total_weight(target_text) / (
++            self.calculate_total_weight(ref_text) / ref_duration
++        )
++        if est < low_threshold:
++            return low_threshold * (est / low_threshold) ** (1.0 / boost_strength)
++        return est
++
++
++REF = "x" * 40          # 40 characters spoken in 125 tokens (5 s at 25 tokens/s)
++REF_TOKENS = 125
++
++
++def test_short_text_speed_takes_back_the_extra_time():
++    est = _Estimator()
++    short = "حاضر."          # about 0.6 s of speech, which OmniVoice plans at about 1.4 s
++
++    natural = len(short) / (len(REF) / REF_TOKENS)
++    planned = est.estimate_duration(short, REF, REF_TOKENS)
++
++    assert planned > natural * 2, "the boost this fix is about"
++
++    default = tts_server.short_text_speed(est, REF, REF_TOKENS, short, keep=1.0)
++    none = tts_server.short_text_speed(est, REF, REF_TOKENS, short, keep=0.0)
++    half = tts_server.short_text_speed(est, REF, REF_TOKENS, short, keep=0.5)
++
++    assert default == 1.0
++    assert planned / none == pytest.approx(natural), "keep=0 plans exactly the natural length"
++    assert 1.0 < half < none
++
++
++def test_long_text_and_missing_reference_are_never_touched():
++    est = _Estimator()
++
++    assert tts_server.short_text_speed(est, REF, REF_TOKENS, "ك" * 200, keep=0.0) == 1.0
++    assert tts_server.short_text_speed(est, "", REF_TOKENS, "حاضر.", keep=0.0) == 1.0
++    assert tts_server.short_text_speed(None, REF, REF_TOKENS, "حاضر.", keep=0.0) == 1.0
++
++
++def _model_with_estimator(monkeypatch):
++    model = _FakeModel()
++    model.duration_estimator = _Estimator()
++
++    prompt = types.SimpleNamespace(
++        ref_text=REF, ref_audio_tokens=types.SimpleNamespace(size=lambda dim: REF_TOKENS)
++    )
++
++    monkeypatch.setitem(tts_server._state, "model", model)
++    monkeypatch.setitem(tts_server._state, "prompt", prompt)
++
++    return model
++
++
++def test_generate_passes_the_speed_only_when_needed(monkeypatch):
++    model = _model_with_estimator(monkeypatch)
++
++    tts_server._generate("حاضر.", short_boost=0.0)
++    assert model.last_kwargs["speed"] > 1.5
++
++    tts_server._generate("حاضر.", short_boost=1.0)
++    assert "speed" not in model.last_kwargs, "keep=1.0 is OmniVoice's default: send nothing"
++
++    tts_server._generate("ك" * 200, short_boost=0.0)
++    assert "speed" not in model.last_kwargs, "long text is never touched"
++
++
++def test_the_server_default_applies_when_a_request_sends_nothing(monkeypatch):
++    model = _model_with_estimator(monkeypatch)
++
++    monkeypatch.setattr(tts_server, "SHORT_TEXT_BOOST", 0.0)
++    tts_server._generate("حاضر.")
++    assert model.last_kwargs["speed"] > 1.5
++
++    monkeypatch.setattr(tts_server, "SHORT_TEXT_BOOST", 1.0)
++    tts_server._generate("حاضر.")
++    assert "speed" not in model.last_kwargs
++
++
++def test_a_broken_estimate_falls_back_to_omnivoice_default(monkeypatch):
++    model = _model_with_estimator(monkeypatch)
++    monkeypatch.setitem(tts_server._state, "prompt", "PROMPT")   # no .ref_text: the estimate fails
++
++    pcm, rate = tts_server._generate("حاضر.", short_boost=0.0)
++
++    assert rate == 24000 and pcm, "synthesis must still work"
++    assert "speed" not in model.last_kwargs
++
++
++def test_short_boost_is_validated_and_reaches_the_model(monkeypatch):
++    from fastapi.testclient import TestClient
++
++    model = _model_with_estimator(monkeypatch)
++    client = TestClient(tts_server.app)
++    headers = {"Authorization": f"Bearer {tts_server.TOKEN}"}
++
++    assert client.post("/synthesize", json={"text": "حاضر.", "short_boost": 1.5}, headers=headers).status_code == 422
++
++    ok = client.post("/synthesize", json={"text": "حاضر.", "short_boost": 0.0}, headers=headers)
++
++    assert ok.status_code == 200
++    assert model.last_kwargs["speed"] > 1.5
++
++
++def test_a_different_short_boost_means_a_different_cache_name(monkeypatch):
++    before = tts_server._speaker_id()
++    monkeypatch.setattr(tts_server, "SHORT_TEXT_BOOST", 0.123)
++
++    assert tts_server._speaker_id() != before
+diff --git a/backend/tests/test_tts_text.py b/backend/tests/test_tts_text.py
+new file mode 100644
+index 00000000..bae3a0a3
+--- /dev/null
++++ b/backend/tests/test_tts_text.py
+@@ -0,0 +1,68 @@
++"""
++Rules that turn the agent's text into text the speech model reads well.
++Run from the repo root:  python -m pytest backend/tests/test_tts_text.py
++"""
++
++import pytest
++
++from backend.tts_text import prepare_for_tts, spell_egyptian
++
++
++@pytest.mark.parametrize(
++    "number, words",
++    [
++        (0, "صفر"), (1, "واحد"), (2, "اتنين"), (5, "خمسة"), (10, "عشرة"),
++        (11, "احداشر"), (15, "خمستاشر"), (20, "عشرين"), (21, "واحد وعشرين"),
++        (99, "تسعة وتسعين"), (100, "مية"), (105, "مية وخمسة"), (120, "مية وعشرين"),
++        (200, "ميتين"), (300, "تلتمية"), (999, "تسعمية وتسعة وتسعين"),
++        (1000, "ألف"), (1001, "ألف وواحد"), (2000, "ألفين"), (3000, "تلات تلاف"),
++        (10000, "عشر تلاف"), (11000, "احداشر ألف"), (100000, "مية ألف"),
++        (250000, "ميتين وخمسين ألف"), (1000000, "مليون"), (2000000, "مليونين"),
++        (2500000, "مليونين وخمسمية ألف"), (3000000, "تلاتة مليون"),
++        (12000000, "اتناشر مليون"), (1250300, "مليون وميتين وخمسين ألف وتلتمية"),
++    ],
++)
++def test_numbers_are_spelled_in_egyptian_arabic(number, words):
++    assert spell_egyptian(number) == words
++
++
++def test_the_agents_real_summary_lines():
++    assert prepare_for_tts("الميزانية: 2500000 جنيه.") == "الميزانية، مليونين وخمسمية ألف جنيه."
++    assert prepare_for_tts("المساحة: 120 متر مربع.") == "المساحة، مية وعشرين متر مربع."
++    assert prepare_for_tts("البلكونات: 1.") == "البلكونات، واحد."
++
++
++def test_digits_in_any_script_and_thousands_separators():
++    assert prepare_for_tts("كام حمام؟ مثلاً ١ أو ٢.") == "كام حمام؟ مثلا واحد أو اتنين."
++    assert prepare_for_tts("1,500,000 جنيه") == "مليون وخمسمية ألف جنيه"
++    assert prepare_for_tts("۴ أوض") == "أربعة أوض"
++
++
++def test_decimals_percent_and_unreadable_long_numbers():
++    assert prepare_for_tts("12.5 متر") == "اتناشر فاصلة خمسة متر"
++    assert prepare_for_tts("15%") == "خمستاشر في المية"
++    assert prepare_for_tts("007") == "صفر صفر سبعة"
++    assert prepare_for_tts("1234567890") == "واحد اتنين تلاتة أربعة خمسة ستة سبعة تمانية تسعة صفر"
++
++
++def test_vowel_marks_quotes_brackets_and_colons():
++    assert prepare_for_tts("تمام، عدّلت:") == "تمام، عدلت،"
++    assert prepare_for_tts("تقريباً") == "تقريبا"
++    assert prepare_for_tts('حد زي "أقل من ١٠٠"، أو') == "حد زي أقل من مية، أو"
++    assert prepare_for_tts("أمريكاني مفتوح (افتراضي). ريسبشن") == "أمريكاني مفتوح، افتراضي. ريسبشن"
++
++
++def test_short_phrases_and_plain_sentences_are_left_alone():
++    for text in ("حاضر.", "وكمان،", "خد وقتك.", "عايز كام حمام؟", "Hello there."):
++        assert prepare_for_tts(text) == text
++
++
++def test_the_result_is_stable_and_never_empty():
++    text = "تمام، عدّلت: الميزانية: 2500000 جنيه (افتراضي)."
++
++    once = prepare_for_tts(text)
++
++    assert prepare_for_tts(once) == once
++    assert prepare_for_tts("()") == "()"
++    assert prepare_for_tts("   ") == ""
++    assert prepare_for_tts(None) == ""
+diff --git a/backend/tts_plugin.py b/backend/tts_plugin.py
+index 0ad687e8..aa5a4594 100644
+--- a/backend/tts_plugin.py
++++ b/backend/tts_plugin.py
+@@ -44,6 +44,7 @@ from pathlib import Path
+ import numpy as np
+ 
+ from backend import config
++from backend.tts_text import CACHE_TAG, prepare_for_tts
+ 
+ logger = logging.getLogger("tts")
+ 
+@@ -316,10 +317,17 @@ def _speaker_id() -> str:
+     return f"omnivoice-masri-{h.hexdigest()[:8]}"
+ 
+ 
++def _with_text_tag(speaker: str) -> str:
++    """Clips made from cleaned text must never be mixed with clips from raw text."""
++
++    return f"{speaker}-{CACHE_TAG}" if config.TTS_TEXT_PREP else speaker
++
++
+ class OmniVoiceTTS:
+ 
+     def __init__(self):
+-        self.speaker = _remote_speaker_id() if _remote_enabled() else _speaker_id()
++        base = _remote_speaker_id() if _remote_enabled() else _speaker_id()
++        self.speaker = _with_text_tag(base)
+ 
+     async def synthesize(self, text: str) -> tuple[bytes, int]:
+         """Text in, (PCM16 mono bytes, sample_rate) out. ("", 0) for empty text."""
+@@ -329,9 +337,14 @@ class OmniVoiceTTS:
+         if not text:
+             return b"", 0
+ 
++        spoken = prepare_for_tts(text) if config.TTS_TEXT_PREP else text
++
++        if spoken != text:
++            logger.info("[TTS] Text prepared: %r -> %r", text[:90], spoken[:90])
++
+         loop = asyncio.get_running_loop()
+ 
+         if _remote_enabled():
+-            return await loop.run_in_executor(None, _remote_synthesize_blocking, text)
++            return await loop.run_in_executor(None, _remote_synthesize_blocking, spoken)
+ 
+-        return await loop.run_in_executor(_executor, _generate_blocking, text)
++        return await loop.run_in_executor(_executor, _generate_blocking, spoken)
+diff --git a/backend/tts_text.py b/backend/tts_text.py
+new file mode 100644
+index 00000000..0ec47bcf
+--- /dev/null
++++ b/backend/tts_text.py
+@@ -0,0 +1,200 @@
++"""
++Turns the agent's text into text a speech model reads well.
++
++Why this exists: OmniVoice plans how long each clip should be from the
++characters in the text, and the model was fine-tuned on Egyptian
++transcripts written in words. Text that is full of digits, colons,
++brackets, quotes and vowel marks (diacritics) is outside what it saw, so
++it can mispronounce, mumble a number, or fill the planned time with
++sounds that are not in the text.
++
++What it changes (only the text sent to the speech model; the chat on
++screen is untouched):
++
++    - digits -> Egyptian Arabic words      2500000 -> مليونين وخمسمية ألف
++    - vowel marks removed                   عدّلت   -> عدلت
++    - ":" ";" -> "،", brackets -> commas, quotes removed
++
++Bump CACHE_TAG whenever the rules change: it is part of the cached audio
++file name, so clips made with the old rules are never replayed.
++"""
++
++import re
++
++CACHE_TAG = "tp1"
++
++# ============================================================
++# Numbers -> Egyptian Arabic words
++# ============================================================
++
++_DIGITS = {ord(c): str(i) for i, c in enumerate("٠١٢٣٤٥٦٧٨٩")}
++_DIGITS.update({ord(c): str(i) for i, c in enumerate("۰۱۲۳۴۵۶۷۸۹")})
++
++_ONES = [
++    "صفر", "واحد", "اتنين", "تلاتة", "أربعة", "خمسة", "ستة", "سبعة", "تمانية", "تسعة",
++    "عشرة", "احداشر", "اتناشر", "تلاتاشر", "أربعتاشر", "خمستاشر", "ستاشر", "سبعتاشر",
++    "تمنتاشر", "تسعتاشر",
++]
++
++_TENS = {
++    2: "عشرين", 3: "تلاتين", 4: "أربعين", 5: "خمسين",
++    6: "ستين", 7: "سبعين", 8: "تمانين", 9: "تسعين",
++}
++
++_HUNDREDS = {
++    1: "مية", 2: "ميتين", 3: "تلتمية", 4: "ربعمية", 5: "خمسمية",
++    6: "ستمية", 7: "سبعمية", 8: "تمنمية", 9: "تسعمية",
++}
++
++# 3 to 10 thousand: "تلات تلاف", not "تلاتة ألف"
++_FEW_THOUSANDS = {
++    3: "تلات تلاف", 4: "أربع تلاف", 5: "خمس تلاف", 6: "ست تلاف",
++    7: "سبع تلاف", 8: "تمن تلاف", 9: "تسع تلاف", 10: "عشر تلاف",
++}
++
++
++def _below_100(n: int) -> str:
++
++    if n < 20:
++        return _ONES[n]
++
++    tens, unit = divmod(n, 10)
++
++    return _TENS[tens] if unit == 0 else f"{_ONES[unit]} و{_TENS[tens]}"
++
++
++def _below_1000(n: int) -> str:
++
++    hundreds, rest = divmod(n, 100)
++
++    parts = []
++
++    if hundreds:
++        parts.append(_HUNDREDS[hundreds])
++
++    if rest:
++        parts.append(_below_100(rest))
++
++    return " و".join(parts)
++
++
++def spell_egyptian(n: int) -> str:
++    """0 to 999,999,999 in Egyptian Arabic words."""
++
++    if n == 0:
++        return _ONES[0]
++
++    millions, rest = divmod(n, 1_000_000)
++    thousands, units = divmod(rest, 1000)
++
++    parts = []
++
++    if millions:
++        if millions == 1:
++            parts.append("مليون")
++        elif millions == 2:
++            parts.append("مليونين")
++        else:
++            parts.append(f"{_below_1000(millions)} مليون")
++
++    if thousands:
++        if thousands == 1:
++            parts.append("ألف")
++        elif thousands == 2:
++            parts.append("ألفين")
++        elif thousands <= 10:
++            parts.append(_FEW_THOUSANDS[thousands])
++        else:
++            parts.append(f"{_below_1000(thousands)} ألف")
++
++    if units:
++        parts.append(_below_1000(units))
++
++    return " و".join(parts)
++
++
++def _digit_by_digit(digits: str) -> str:
++    return " ".join(_ONES[int(d)] for d in digits)
++
++
++_NUMBER = re.compile(r"\d+(?:[.٫]\d+)?")
++
++
++def _spell_number(match: re.Match) -> str:
++
++    token = match.group(0)
++
++    whole, _, fraction = token.replace("٫", ".").partition(".")
++
++    # Too long (a phone number, an id) or with leading zeros: read it digit by digit.
++    if len(whole) > 9 or (len(whole) > 1 and whole.startswith("0")):
++        spoken = _digit_by_digit(whole)
++    else:
++        spoken = spell_egyptian(int(whole))
++
++    if fraction:
++        spoken += " فاصلة " + _digit_by_digit(fraction)
++
++    return spoken
++
++
++def _spell_numbers(text: str) -> str:
++
++    text = text.translate(_DIGITS)
++
++    # 1,500,000 -> 1500000 (only real thousands groups)
++    text = re.sub(r"(?<=\d)[,٬](?=\d{3}(?!\d))", "", text)
++
++    text = re.sub(r"\s*%", " في المية", text)
++
++    return _NUMBER.sub(_spell_number, text)
++
++
++# ============================================================
++# Symbols and vowel marks
++# ============================================================
++
++# fatha, damma, kasra, shadda, sukun, tanween, superscript alef, tatweel
++_DIACRITICS = re.compile(r"[\u064B-\u065F\u0670\u0640]")
++
++
++def _clean_symbols(text: str) -> str:
++
++    text = _DIACRITICS.sub("", text)
++
++    text = re.sub(r'[«»"“”„]', "", text)
++
++    # "(assumed)" -> ", assumed,"
++    text = re.sub(r"[(\[{]", "، ", text)
++    text = re.sub(r"[)\]}]", "، ", text)
++
++    # "label: value" is spoken as a short pause
++    text = re.sub(r"[:؛;]", "،", text)
++
++    text = text.replace("…", ".")
++
++    # ---- tidy the punctuation this created ----
++    text = re.sub(r"\s+([،,.؟?!])", r"\1", text)          # no space before punctuation
++    text = re.sub(r"([،,]\s*){2,}", "، ", text)            # "،،" -> "،"
++    text = re.sub(r"[،,]\s*([.؟?!])", r"\1", text)         # "،." -> "."
++    text = re.sub(r"([.؟?!])\s*[،,]", r"\1", text)         # ".،" -> "."
++    text = re.sub(r"^[\s،,]+", "", text)                   # nothing but spaces before the text
++
++    return " ".join(text.split())
++
++
++# ============================================================
++# Public
++# ============================================================
++
++def prepare_for_tts(text: str) -> str:
++    """The text to send to the speech model. Never returns an empty string for non-empty input."""
++
++    original = (text or "").strip()
++
++    if not original:
++        return ""
++
++    prepared = _clean_symbols(_spell_numbers(original))
++
++    return prepared or original
+diff --git a/colab/omnivoice_tts_server.ipynb b/colab/omnivoice_tts_server.ipynb
+index eed4048f..35869fbd 100644
+--- a/colab/omnivoice_tts_server.ipynb
++++ b/colab/omnivoice_tts_server.ipynb
+@@ -2,7 +2,7 @@
+  "cells": [
+   {
+    "cell_type": "markdown",
+-   "id": "ef2b00e8",
++   "id": "7d2172e1",
+    "metadata": {},
+    "source": [
+     "# OmniVoice Masri TTS — Server + Cloudflare Tunnel\n",
+@@ -13,6 +13,10 @@
+     "\n",
+     "**Before you start:** Runtime → Change runtime type → T4 GPU.\n",
+     "\n",
++    "**Private adapter?** Colab needs a Hugging Face token to download it. Add it once as a\n",
++    "Colab secret: key icon (left sidebar) → Add new secret → Name `HF_TOKEN`, Value = a *read*\n",
++    "token from huggingface.co/settings/tokens → turn on *Notebook access*.\n",
++    "\n",
+     "**Note:** the tunnel URL is random and changes every time this notebook is (re)run,\n",
+     "and so does the access token. The last cells print both as two ready-to-paste lines\n",
+     "for the backend's `.env`. Update them after every restart."
+@@ -21,7 +25,7 @@
+   {
+    "cell_type": "code",
+    "execution_count": null,
+-   "id": "2f56a177",
++   "id": "f43fc569",
+    "metadata": {},
+    "outputs": [],
+    "source": [
+@@ -33,7 +37,7 @@
+   {
+    "cell_type": "code",
+    "execution_count": null,
+-   "id": "588280fe",
++   "id": "8b2312be",
+    "metadata": {},
+    "outputs": [],
+    "source": [
+@@ -46,7 +50,7 @@
+   {
+    "cell_type": "code",
+    "execution_count": null,
+-   "id": "58f47939",
++   "id": "5865cb63",
+    "metadata": {},
+    "outputs": [],
+    "source": [
+@@ -67,15 +71,32 @@
+     "SPEED = 1.0          # 1.0 = normal speaking speed\n",
+     "TTS_LANGUAGE = \"\"    # optional language hint (e.g. \"arz\"); empty = none\n",
+     "\n",
++    "# Very short phrases (\"حاضر.\") get MORE planned time than their words need, and the\n",
++    "# model can fill it with stretched sounds or words that are not in the text.\n",
++    "# This is how much of that lengthening to keep: 1.0 = OmniVoice default, 0.0 = none.\n",
++    "# Use the listening cell at the end to pick a value.\n",
++    "SHORT_TEXT_BOOST = 0.5\n",
++    "\n",
+     "# Shared secret. The tunnel URL is public, so this is what stops strangers\n",
+     "# from using your GPU. A new one is generated on every run.\n",
+-    "TTS_TOKEN = secrets.token_urlsafe(24)"
++    "TTS_TOKEN = secrets.token_urlsafe(24)\n",
++    "\n",
++    "# Hugging Face token (a Colab secret named HF_TOKEN, see the note at the top).\n",
++    "# Needed while the adapter repo is private.\n",
++    "from google.colab import userdata\n",
++    "\n",
++    "try:\n",
++    "    HF_TOKEN = userdata.get(\"HF_TOKEN\")\n",
++    "except Exception:\n",
++    "    HF_TOKEN = None\n",
++    "\n",
++    "print(\"Hugging Face token:\", \"found\" if HF_TOKEN else \"NOT found (needed while the adapter repo is private)\")"
+    ]
+   },
+   {
+    "cell_type": "code",
+    "execution_count": null,
+-   "id": "de2cb296",
++   "id": "7b6b4fce",
+    "metadata": {},
+    "outputs": [],
+    "source": [
+@@ -100,7 +121,7 @@
+   {
+    "cell_type": "code",
+    "execution_count": null,
+-   "id": "ed2f3a98",
++   "id": "80c1d562",
+    "metadata": {},
+    "outputs": [],
+    "source": [
+@@ -122,9 +143,16 @@
+     "Auth is a shared secret: \"Authorization: Bearer <TTS_TOKEN>\". The tunnel\n",
+     "URL is public, so the token is what keeps strangers from using your GPU.\n",
+     "\n",
++    "Short phrases: OmniVoice plans each clip's length up front from the text.\n",
++    "For very short text (\"حاضر.\", \"وكمان،\") it deliberately plans much MORE time\n",
++    "than the words need (up to 2-3x), and the model fills the extra time with\n",
++    "stretched sounds or words that are not in the text. TTS_SHORT_TEXT_BOOST\n",
++    "says how much of that lengthening to keep: 1.0 = OmniVoice's default,\n",
++    "0.0 = none. POST /synthesize can override it per request (\"short_boost\").\n",
++    "\n",
+     "Everything is configured with environment variables (the notebook sets\n",
+     "them): TTS_TOKEN (required), TTS_BASE_MODEL, TTS_ADAPTER, TTS_REF_AUDIO,\n",
+-    "TTS_REF_TEXT, TTS_LANGUAGE, TTS_NUM_STEP, TTS_SPEED.\n",
++    "TTS_REF_TEXT, TTS_LANGUAGE, TTS_NUM_STEP, TTS_SPEED, TTS_SHORT_TEXT_BOOST.\n",
+     "\"\"\"\n",
+     "\n",
+     "import hashlib\n",
+@@ -150,6 +178,7 @@
+     "LANGUAGE = os.getenv(\"TTS_LANGUAGE\", \"\").strip() or None\n",
+     "NUM_STEP = int(os.getenv(\"TTS_NUM_STEP\", \"32\"))\n",
+     "SPEED = float(os.getenv(\"TTS_SPEED\", \"1.0\"))\n",
++    "SHORT_TEXT_BOOST = min(1.0, max(0.0, float(os.getenv(\"TTS_SHORT_TEXT_BOOST\", \"0.5\"))))\n",
+     "TOKEN = os.getenv(\"TTS_TOKEN\", \"\")\n",
+     "\n",
+     "if not TOKEN:\n",
+@@ -163,7 +192,7 @@
+     "\n",
+     "\n",
+     "def _speaker_id() -> str:\n",
+-    "    \"\"\"Same recipe as backend/tts_plugin.py, so cache names match local runs.\"\"\"\n",
++    "    \"\"\"Names the voice AND how it is produced: any change gives different cached clips.\"\"\"\n",
+     "\n",
+     "    h = hashlib.sha256()\n",
+     "\n",
+@@ -171,6 +200,7 @@
+     "    h.update((REF_TEXT or \"\").encode())\n",
+     "    h.update((LANGUAGE or \"\").encode())\n",
+     "    h.update(str(SPEED).encode())\n",
++    "    h.update(str(SHORT_TEXT_BOOST).encode())\n",
+     "\n",
+     "    if REF_AUDIO and Path(REF_AUDIO).is_file():\n",
+     "        h.update(Path(REF_AUDIO).read_bytes())\n",
+@@ -232,7 +262,59 @@
+     "    logger.info(\"Ready | speaker=%s | sample_rate=%s\", _state[\"speaker\"], model.sampling_rate)\n",
+     "\n",
+     "\n",
+-    "def _generate(text: str) -> tuple[bytes, int]:\n",
++    "def short_text_speed(estimator, ref_text, ref_tokens, text, keep) -> float:\n",
++    "    \"\"\"\n",
++    "    The `speed` that takes back part of OmniVoice's extra time for short text.\n",
++    "\n",
++    "    OmniVoice plans  est = estimate / speed  tokens for a clip. For text\n",
++    "    whose natural length is under about 2 s it inflates `estimate` (a\n",
++    "    power-curve boost). Returns 1.0 when nothing should change, otherwise\n",
++    "    a speed above 1.0:\n",
++    "\n",
++    "        keep = 1.0 -> 1.0               (OmniVoice's own behaviour)\n",
++    "        keep = 0.0 -> boost removed     (planned length = natural length)\n",
++    "    \"\"\"\n",
++    "\n",
++    "    if estimator is None or keep >= 1.0 or not ref_text or not ref_tokens:\n",
++    "        return 1.0\n",
++    "\n",
++    "    ref_weight = estimator.calculate_total_weight(ref_text)\n",
++    "    target_weight = estimator.calculate_total_weight(text)\n",
++    "\n",
++    "    if ref_weight <= 0 or target_weight <= 0:\n",
++    "        return 1.0\n",
++    "\n",
++    "    natural = target_weight / (ref_weight / ref_tokens)\n",
++    "    planned = estimator.estimate_duration(text, ref_text, ref_tokens)\n",
++    "\n",
++    "    if natural <= 0 or planned <= natural:\n",
++    "        return 1.0\n",
++    "\n",
++    "    return 1.0 + (planned / natural - 1.0) * (1.0 - keep)\n",
++    "\n",
++    "\n",
++    "def _boost_speed(text: str, keep: float) -> float:\n",
++    "\n",
++    "    try:\n",
++    "        model = _state[\"model\"]\n",
++    "        prompt = _state[\"prompt\"]\n",
++    "\n",
++    "        if prompt is not None:\n",
++    "            ref_text, ref_tokens = prompt.ref_text, int(prompt.ref_audio_tokens.size(-1))\n",
++    "        else:\n",
++    "            # OmniVoice's own fallback when there is no reference clip\n",
++    "            ref_text, ref_tokens = \"Nice to meet you.\", 25\n",
++    "\n",
++    "        return short_text_speed(\n",
++    "            getattr(model, \"duration_estimator\", None), ref_text, ref_tokens, text, keep\n",
++    "        )\n",
++    "\n",
++    "    except Exception:\n",
++    "        logger.exception(\"Could not work out the short-text speed; using OmniVoice's default\")\n",
++    "        return 1.0\n",
++    "\n",
++    "\n",
++    "def _generate(text: str, short_boost: float | None = None) -> tuple[bytes, int]:\n",
+     "\n",
+     "    model = _state[\"model\"]\n",
+     "\n",
+@@ -244,8 +326,11 @@
+     "    if LANGUAGE:\n",
+     "        kwargs[\"language\"] = LANGUAGE\n",
+     "\n",
+-    "    if SPEED != 1.0:\n",
+-    "        kwargs[\"speed\"] = SPEED\n",
++    "    keep = SHORT_TEXT_BOOST if short_boost is None else short_boost\n",
++    "    speed = SPEED * _boost_speed(text, keep)\n",
++    "\n",
++    "    if abs(speed - 1.0) > 1e-3:\n",
++    "        kwargs[\"speed\"] = speed\n",
+     "\n",
+     "    with _gpu_lock, torch.inference_mode():\n",
+     "        audios = model.generate(**kwargs)\n",
+@@ -286,9 +371,29 @@
+     "        raise HTTPException(401, \"Invalid or missing token.\")\n",
+     "\n",
+     "\n",
++    "def _require_model() -> None:\n",
++    "    \"\"\"503 while loading; a clear 500 with the real reason if loading failed.\"\"\"\n",
++    "\n",
++    "    if _state[\"model\"] is not None:\n",
++    "        return\n",
++    "\n",
++    "    if _state[\"error\"]:\n",
++    "        raise HTTPException(\n",
++    "            500,\n",
++    "            f\"The model failed to load on this server: {_state['error']} \"\n",
++    "            \"(see omnivoice_server.log in Colab).\",\n",
++    "        )\n",
++    "\n",
++    "    raise HTTPException(503, \"Model is still loading.\")\n",
++    "\n",
++    "\n",
+     "class SynthRequest(BaseModel):\n",
+     "    text: str = Field(..., min_length=1, max_length=2000)\n",
+     "\n",
++    "    # How much of OmniVoice's short-text lengthening to keep, 0.0 to 1.0.\n",
++    "    # Leave it out to use the server's TTS_SHORT_TEXT_BOOST.\n",
++    "    short_boost: float | None = Field(default=None, ge=0.0, le=1.0)\n",
++    "\n",
+     "\n",
+     "@app.get(\"/health\")\n",
+     "def health():\n",
+@@ -305,13 +410,13 @@
+     "\n",
+     "    _check_auth(authorization)\n",
+     "\n",
+-    "    if _state[\"model\"] is None:\n",
+-    "        raise HTTPException(503, \"Model is still loading.\")\n",
++    "    _require_model()\n",
+     "\n",
+     "    return {\n",
+     "        \"speaker\": _state[\"speaker\"],\n",
+     "        \"sample_rate\": int(_state[\"model\"].sampling_rate),\n",
+     "        \"device\": _state[\"device\"],\n",
++    "        \"short_text_boost\": SHORT_TEXT_BOOST,\n",
+     "    }\n",
+     "\n",
+     "\n",
+@@ -320,15 +425,14 @@
+     "\n",
+     "    _check_auth(authorization)\n",
+     "\n",
+-    "    if _state[\"model\"] is None:\n",
+-    "        raise HTTPException(503, \"Model is still loading.\")\n",
++    "    _require_model()\n",
+     "\n",
+     "    text = req.text.strip()\n",
+     "\n",
+     "    if not text:\n",
+     "        raise HTTPException(422, \"Text is empty.\")\n",
+     "\n",
+-    "    pcm16, sample_rate = _generate(text)\n",
++    "    pcm16, sample_rate = _generate(text, req.short_boost)\n",
+     "\n",
+     "    return Response(\n",
+     "        content=pcm16,\n",
+@@ -340,7 +444,7 @@
+   {
+    "cell_type": "code",
+    "execution_count": null,
+-   "id": "0893239c",
++   "id": "98842e95",
+    "metadata": {},
+    "outputs": [],
+    "source": [
+@@ -367,7 +471,7 @@
+   {
+    "cell_type": "code",
+    "execution_count": null,
+-   "id": "03ce699b",
++   "id": "53a7b0c6",
+    "metadata": {},
+    "outputs": [],
+    "source": [
+@@ -383,6 +487,30 @@
+     "SERVER_LOG = \"/content/omnivoice_server.log\"\n",
+     "MAX_WAIT_SECONDS = 600\n",
+     "\n",
++    "# Re-running this cell: stop any earlier server so port 8000 is free.\n",
++    "if \"server_process\" in globals() and server_process.poll() is None:\n",
++    "    server_process.terminate()\n",
++    "subprocess.run([\"pkill\", \"-f\", \"uvicorn api:app\"], check=False)\n",
++    "time.sleep(1)\n",
++    "\n",
++    "# The adapter repo is private: check the token can read it BEFORE the long model load.\n",
++    "hf_headers = {\"Authorization\": f\"Bearer {HF_TOKEN}\"} if HF_TOKEN else {}\n",
++    "\n",
++    "try:\n",
++    "    hf_check = requests.get(f\"https://huggingface.co/api/models/{ADAPTER}\", headers=hf_headers, timeout=20)\n",
++    "except requests.RequestException as e:\n",
++    "    print(\"Could not reach huggingface.co to check access:\", e)\n",
++    "else:\n",
++    "    if hf_check.status_code in (401, 403, 404):\n",
++    "        raise RuntimeError(\n",
++    "            f\"Hugging Face does not give this notebook access to {ADAPTER} \"\n",
++    "            f\"(HTTP {hf_check.status_code}). The repo is private, so add a read token as a Colab \"\n",
++    "            \"secret named HF_TOKEN (key icon, left sidebar; turn on Notebook access), \"\n",
++    "            \"then re-run the settings cell and this cell. \"\n",
++    "            \"Also check that the token belongs to the account that owns the repo.\"\n",
++    "        )\n",
++    "    print(\"Hugging Face access to the adapter: OK\")\n",
++    "\n",
+     "if REF_AUDIO and not os.path.exists(REF_AUDIO):\n",
+     "    raise RuntimeError(\n",
+     "        f\"Reference clip not found: {REF_AUDIO}. Run the upload cell, \"\n",
+@@ -398,8 +526,12 @@
+     "    \"TTS_NUM_STEP\": str(NUM_STEP),\n",
+     "    \"TTS_SPEED\": str(SPEED),\n",
+     "    \"TTS_LANGUAGE\": TTS_LANGUAGE,\n",
++    "    \"TTS_SHORT_TEXT_BOOST\": str(SHORT_TEXT_BOOST),\n",
+     "}\n",
+     "\n",
++    "if HF_TOKEN:\n",
++    "    server_env[\"HF_TOKEN\"] = HF_TOKEN\n",
++    "\n",
+     "log_file = open(SERVER_LOG, \"w\")\n",
+     "\n",
+     "server_process = subprocess.Popen(\n",
+@@ -412,6 +544,8 @@
+     "\n",
+     "print(\"Starting OmniVoice API (this includes model download + load — can take a while)...\")\n",
+     "\n",
++    "server_ready = False\n",
++    "\n",
+     "for elapsed in range(MAX_WAIT_SECONDS):\n",
+     "\n",
+     "    if server_process.poll() is not None:\n",
+@@ -430,6 +564,7 @@
+     "\n",
+     "        if health.get(\"loaded\"):\n",
+     "            print(\"OmniVoice API is up:\", health)\n",
++    "            server_ready = True\n",
+     "            break\n",
+     "    except requests.RequestException:\n",
+     "        pass\n",
+@@ -440,13 +575,21 @@
+     "    time.sleep(1)\n",
+     "\n",
+     "else:\n",
+-    "    print(f\"API did not become ready within {MAX_WAIT_SECONDS}s — check {SERVER_LOG}\")"
++    "    print(f\"API did not become ready within {MAX_WAIT_SECONDS}s.\")\n",
++    "\n",
++    "if not server_ready:\n",
++    "    print(\"---- last lines of the server log ----\")\n",
++    "    print(\"\".join(open(SERVER_LOG).readlines()[-25:]))\n",
++    "    raise RuntimeError(\n",
++    "        \"The OmniVoice server is not ready, so the tunnel cell would only expose \"\n",
++    "        \"a dead server. Fix the problem shown above, then re-run this cell.\"\n",
++    "    )"
+    ]
+   },
+   {
+    "cell_type": "code",
+    "execution_count": null,
+-   "id": "66dd7f79",
++   "id": "d3246cb9",
+    "metadata": {},
+    "outputs": [],
+    "source": [
+@@ -461,6 +604,9 @@
+     "\n",
+     "TUNNEL_LOG = \"/content/cloudflared.log\"\n",
+     "\n",
++    "if \"tunnel_process\" in globals() and tunnel_process.poll() is None:\n",
++    "    tunnel_process.terminate()   # re-running this cell: stop the earlier tunnel\n",
++    "\n",
+     "tunnel_log_file = open(TUNNEL_LOG, \"w\")\n",
+     "\n",
+     "tunnel_process = subprocess.Popen(\n",
+@@ -513,7 +659,7 @@
+   {
+    "cell_type": "code",
+    "execution_count": null,
+-   "id": "0ff9a430",
++   "id": "0e17602b",
+    "metadata": {},
+    "outputs": [],
+    "source": [
+@@ -549,6 +695,42 @@
+     "print(f\"{len(wave) / rate:.1f}s of audio generated in {time.perf_counter() - start:.1f}s\")\n",
+     "display(Audio(wave, rate=rate))"
+    ]
++  },
++  {
++   "cell_type": "code",
++   "execution_count": null,
++   "id": "68ff9e56",
++   "metadata": {},
++   "outputs": [],
++   "source": [
++    "# Optional: hear how much of OmniVoice's short-text lengthening to keep.\n",
++    "# 1.0 = OmniVoice default (longest), 0.0 = none (tightest).\n",
++    "# If a short phrase sounds padded with extra sounds or words, lower the value\n",
++    "# (set SHORT_TEXT_BOOST in the settings cell, then re-run the start-server cell).\n",
++    "# If it sounds clipped or rushed, raise it.\n",
++    "\n",
++    "import numpy as np\n",
++    "import requests\n",
++    "from IPython.display import Audio, display\n",
++    "\n",
++    "SHORT_PHRASES = [\"حاضر.\", \"وكمان،\", \"خد وقتك.\", \"تمام، عدلت،\"]   # edit freely\n",
++    "LEVELS = [1.0, 0.5, 0.0]\n",
++    "\n",
++    "for phrase in SHORT_PHRASES:\n",
++    "    print(phrase)\n",
++    "    for keep in LEVELS:\n",
++    "        r = requests.post(\n",
++    "            f\"{PUBLIC_URL}/synthesize\",\n",
++    "            json={\"text\": phrase, \"short_boost\": keep},\n",
++    "            headers={\"Authorization\": f\"Bearer {TTS_TOKEN}\"},\n",
++    "            timeout=120,\n",
++    "        )\n",
++    "        r.raise_for_status()\n",
++    "        rate = int(r.headers[\"X-Sample-Rate\"])\n",
++    "        wave = np.frombuffer(r.content, dtype=\"<i2\").astype(np.float32) / 32768\n",
++    "        print(f\"   short_boost={keep}: {len(wave) / rate:.2f}s\")\n",
++    "        display(Audio(wave, rate=rate))"
++   ]
+   }
+  ],
+  "metadata": {
+diff --git a/colab/tts_server.py b/colab/tts_server.py
+index 7a684c5d..eb1f61ed 100644
+--- a/colab/tts_server.py
++++ b/colab/tts_server.py
+@@ -15,9 +15,16 @@ Endpoints
+ Auth is a shared secret: "Authorization: Bearer <TTS_TOKEN>". The tunnel
+ URL is public, so the token is what keeps strangers from using your GPU.
+ 
++Short phrases: OmniVoice plans each clip's length up front from the text.
++For very short text ("حاضر.", "وكمان،") it deliberately plans much MORE time
++than the words need (up to 2-3x), and the model fills the extra time with
++stretched sounds or words that are not in the text. TTS_SHORT_TEXT_BOOST
++says how much of that lengthening to keep: 1.0 = OmniVoice's default,
++0.0 = none. POST /synthesize can override it per request ("short_boost").
++
+ Everything is configured with environment variables (the notebook sets
+ them): TTS_TOKEN (required), TTS_BASE_MODEL, TTS_ADAPTER, TTS_REF_AUDIO,
+-TTS_REF_TEXT, TTS_LANGUAGE, TTS_NUM_STEP, TTS_SPEED.
++TTS_REF_TEXT, TTS_LANGUAGE, TTS_NUM_STEP, TTS_SPEED, TTS_SHORT_TEXT_BOOST.
+ """
+ 
+ import hashlib
+@@ -43,6 +50,7 @@ REF_TEXT = os.getenv("TTS_REF_TEXT", "")
+ LANGUAGE = os.getenv("TTS_LANGUAGE", "").strip() or None
+ NUM_STEP = int(os.getenv("TTS_NUM_STEP", "32"))
+ SPEED = float(os.getenv("TTS_SPEED", "1.0"))
++SHORT_TEXT_BOOST = min(1.0, max(0.0, float(os.getenv("TTS_SHORT_TEXT_BOOST", "0.5"))))
+ TOKEN = os.getenv("TTS_TOKEN", "")
+ 
+ if not TOKEN:
+@@ -56,7 +64,7 @@ _gpu_lock = threading.Lock()
+ 
+ 
+ def _speaker_id() -> str:
+-    """Same recipe as backend/tts_plugin.py, so cache names match local runs."""
++    """Names the voice AND how it is produced: any change gives different cached clips."""
+ 
+     h = hashlib.sha256()
+ 
+@@ -64,6 +72,7 @@ def _speaker_id() -> str:
+     h.update((REF_TEXT or "").encode())
+     h.update((LANGUAGE or "").encode())
+     h.update(str(SPEED).encode())
++    h.update(str(SHORT_TEXT_BOOST).encode())
+ 
+     if REF_AUDIO and Path(REF_AUDIO).is_file():
+         h.update(Path(REF_AUDIO).read_bytes())
+@@ -125,7 +134,59 @@ def _load() -> None:
+     logger.info("Ready | speaker=%s | sample_rate=%s", _state["speaker"], model.sampling_rate)
+ 
+ 
+-def _generate(text: str) -> tuple[bytes, int]:
++def short_text_speed(estimator, ref_text, ref_tokens, text, keep) -> float:
++    """
++    The `speed` that takes back part of OmniVoice's extra time for short text.
++
++    OmniVoice plans  est = estimate / speed  tokens for a clip. For text
++    whose natural length is under about 2 s it inflates `estimate` (a
++    power-curve boost). Returns 1.0 when nothing should change, otherwise
++    a speed above 1.0:
++
++        keep = 1.0 -> 1.0               (OmniVoice's own behaviour)
++        keep = 0.0 -> boost removed     (planned length = natural length)
++    """
++
++    if estimator is None or keep >= 1.0 or not ref_text or not ref_tokens:
++        return 1.0
++
++    ref_weight = estimator.calculate_total_weight(ref_text)
++    target_weight = estimator.calculate_total_weight(text)
++
++    if ref_weight <= 0 or target_weight <= 0:
++        return 1.0
++
++    natural = target_weight / (ref_weight / ref_tokens)
++    planned = estimator.estimate_duration(text, ref_text, ref_tokens)
++
++    if natural <= 0 or planned <= natural:
++        return 1.0
++
++    return 1.0 + (planned / natural - 1.0) * (1.0 - keep)
++
++
++def _boost_speed(text: str, keep: float) -> float:
++
++    try:
++        model = _state["model"]
++        prompt = _state["prompt"]
++
++        if prompt is not None:
++            ref_text, ref_tokens = prompt.ref_text, int(prompt.ref_audio_tokens.size(-1))
++        else:
++            # OmniVoice's own fallback when there is no reference clip
++            ref_text, ref_tokens = "Nice to meet you.", 25
++
++        return short_text_speed(
++            getattr(model, "duration_estimator", None), ref_text, ref_tokens, text, keep
++        )
++
++    except Exception:
++        logger.exception("Could not work out the short-text speed; using OmniVoice's default")
++        return 1.0
++
++
++def _generate(text: str, short_boost: float | None = None) -> tuple[bytes, int]:
+ 
+     model = _state["model"]
+ 
+@@ -137,8 +198,11 @@ def _generate(text: str) -> tuple[bytes, int]:
+     if LANGUAGE:
+         kwargs["language"] = LANGUAGE
+ 
+-    if SPEED != 1.0:
+-        kwargs["speed"] = SPEED
++    keep = SHORT_TEXT_BOOST if short_boost is None else short_boost
++    speed = SPEED * _boost_speed(text, keep)
++
++    if abs(speed - 1.0) > 1e-3:
++        kwargs["speed"] = speed
+ 
+     with _gpu_lock, torch.inference_mode():
+         audios = model.generate(**kwargs)
+@@ -179,9 +243,29 @@ def _check_auth(authorization: str | None) -> None:
+         raise HTTPException(401, "Invalid or missing token.")
+ 
+ 
++def _require_model() -> None:
++    """503 while loading; a clear 500 with the real reason if loading failed."""
++
++    if _state["model"] is not None:
++        return
++
++    if _state["error"]:
++        raise HTTPException(
++            500,
++            f"The model failed to load on this server: {_state['error']} "
++            "(see omnivoice_server.log in Colab).",
++        )
++
++    raise HTTPException(503, "Model is still loading.")
++
++
+ class SynthRequest(BaseModel):
+     text: str = Field(..., min_length=1, max_length=2000)
+ 
++    # How much of OmniVoice's short-text lengthening to keep, 0.0 to 1.0.
++    # Leave it out to use the server's TTS_SHORT_TEXT_BOOST.
++    short_boost: float | None = Field(default=None, ge=0.0, le=1.0)
++
+ 
+ @app.get("/health")
+ def health():
+@@ -198,13 +282,13 @@ def info(authorization: str | None = Header(default=None)):
+ 
+     _check_auth(authorization)
+ 
+-    if _state["model"] is None:
+-        raise HTTPException(503, "Model is still loading.")
++    _require_model()
+ 
+     return {
+         "speaker": _state["speaker"],
+         "sample_rate": int(_state["model"].sampling_rate),
+         "device": _state["device"],
++        "short_text_boost": SHORT_TEXT_BOOST,
+     }
+ 
+ 
+@@ -213,15 +297,14 @@ def synthesize(req: SynthRequest, authorization: str | None = Header(default=Non
+ 
+     _check_auth(authorization)
+ 
+-    if _state["model"] is None:
+-        raise HTTPException(503, "Model is still loading.")
++    _require_model()
+ 
+     text = req.text.strip()
+ 
+     if not text:
+         raise HTTPException(422, "Text is empty.")
+ 
+-    pcm16, sample_rate = _generate(text)
++    pcm16, sample_rate = _generate(text, req.short_boost)
+ 
+     return Response(
+         content=pcm16,

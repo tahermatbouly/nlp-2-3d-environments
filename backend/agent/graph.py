@@ -407,17 +407,22 @@ async def process_answer(state: AgentState) -> AgentState:
         transcript=transcript,
         rooms_context=manager.rooms_context(requirements, resolved, lang),
         room_ids=manager.room_ids(requirements, resolved),
+        choice_ids=manager.room_choice_ids(requirements, resolved),
         current_values={
             sid: requirements[sid]
             for sid in resolved
             if requirements.get(sid) is not None
         },
+        revisit_fields=[manager.get_slot(f["name"]) for f in manager.correctable_slots()],
     )
 
     print("[GRAPH] Turn result:", result)
 
     if result["kind"] == "intent":
         return await _handle_intent(state, result["intent_id"])
+
+    if result["kind"] == "revisit":
+        return _handle_revisit(state, result["field"])
 
     if result["kind"] != "answer":
 
@@ -452,9 +457,57 @@ async def process_answer(state: AgentState) -> AgentState:
         state = {**state, "acknowledged_rules": []}
 
     # Say what changed, then carry on with whatever is still missing.
-    echo = [] if correcting else manager.change_segments(changed, requirements, lang)
+    echo = manager.change_segments(changed, requirements, lang)
 
-    return _next_step(state, requirements, resolved, assumed, intent_prompt=echo)
+    next_state = _next_step(state, requirements, resolved, assumed, intent_prompt=echo)
+
+    # After a correction the spoken summary repeats the new values anyway.
+    if correcting and next_state["mode"] == "summary":
+        next_state["intent_prompt"] = []
+
+    return next_state
+
+
+# ============================================================
+# Going back ("let's go back to the bedrooms")
+# ============================================================
+
+def _handle_revisit(state: AgentState, field: str) -> AgentState:
+    """
+    The user wants to change something they already answered, without
+    saying the new value yet. Ask what to change there, then read the
+    reply like any correction. Whatever was open before is asked again
+    afterwards, because _next_step recomputes what is still missing.
+    """
+
+    lang = state["language"]
+    slot = manager.get_slot(field)
+
+    if slot is None:
+        return _retry(state, "wrong_answer")
+
+    requirements = dict(state["requirements"])
+    resolved = list(state["resolved"])
+
+    if field in resolved:
+        prompt = manager.message_segments("revisit", lang)
+    else:
+        # Not answered yet: they are jumping ahead, so just ask it.
+        prompt = manager.question_segments([field], requirements, lang)
+
+    print("[GRAPH] Revisit:", field, "| answered before:", field in resolved)
+
+    return _base(
+        # Earlier "that's fine" answers to soft warnings may be stale now.
+        {**state, "acknowledged_rules": []},
+        requirements,
+        resolved,
+        list(state["assumed"]),
+        mode="correcting",
+        current_slots=[field],
+        pending_validation=None,
+        current_prompt=prompt,
+    )
 
 
 # ============================================================
@@ -492,6 +545,17 @@ async def _handle_intent(state: AgentState, intent_id: str) -> AgentState:
             "intent_prompt": line,
             **quiet,
         }
+
+    # "Never mind, no changes": say the line and carry on with whatever
+    # was open before the user went back.
+    if action == "resume":
+        return _next_step(
+            state,
+            dict(state["requirements"]),
+            list(state["resolved"]),
+            list(state["assumed"]),
+            intent_prompt=line,
+        )
 
     # The line is already a goodbye. Stop here.
     if action == "end_call":
@@ -641,6 +705,7 @@ async def process_validation_reply(state: AgentState) -> AgentState:
             transcript=transcript,
             rooms_context=manager.rooms_context(requirements, resolved, lang),
             room_ids=manager.room_ids(requirements, resolved),
+            choice_ids=manager.room_choice_ids(requirements, resolved),
             current_values={
                 sid: requirements[sid]
                 for sid in resolved
