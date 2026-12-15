@@ -75,7 +75,7 @@
   ],
 
   "policy": {
-    "max_questions_per_turn": 2,
+    "max_questions_per_turn": 1,
     "ask_order": ["basics", "rooms", "kitchen_living", "extras", "connections"],
     "optional_slots_to_ask": ["total_area_m2", "master_has_ensuite", "extra_rooms"],
     "on_user_says_you_decide": "use_default_and_mark_assumed",
@@ -300,7 +300,7 @@
       "default": [],
       "ask_when": [],
       "question": {
-        "en": "Do you want any extra spaces: a balcony, a dining room, storage, or a laundry area?",
+        "en": "Do you want any extra spaces, such as a balcony, a dining room, storage, or a laundry area?",
         "ar_eg": "عايز مساحات زيادة: بلكونة، أوضة سفرة، مخزن، ولا غسيل؟"
       },
       "extraction_hints": {
@@ -320,8 +320,8 @@
         { "slot": "extra_rooms", "op": "contains", "value": "balcony" }
       ],
       "question": {
-        "en": "How many balconies, and which room should each one open from?",
-        "ar_eg": "كام بلكونة، وكل واحدة تفتح على أنهي أوضة؟"
+        "en": "How many balconies do you want?",
+        "ar_eg": "عايز كام بلكونة؟"
       }
     },
     {

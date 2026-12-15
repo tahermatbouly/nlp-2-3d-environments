@@ -301,6 +301,16 @@ RULES:
   id from KNOWN ROOMS (ريسبشن / صالة / ليفينج = living), never the user's word.
 - For room connections use only the ids under KNOWN ROOMS. "open"
   or "من غير باب" = open_passage.
+- Capture everything the user states, even when it answers a question
+  that has not been asked yet. Examples: "the front door opens into
+  the living room" -> entrance_room = living (and has_living_room =
+  true). The user describes how rooms link in their own words (for
+  example "connect the bathrooms to the bedrooms with a hallway and put
+  the kitchen and reception at the end") -> connections_mode = manual,
+  bedroom_access = hallway when a hallway is mentioned, plus
+  room_connections for every pair of known rooms they name.
+- A short "no" / "لا" / "yes" / "أيوه" answers ONLY the single current
+  question; fill that one field and nothing else.
 - Fields marked ALREADY ANSWERED hold what the user said earlier.
   Only set one of them when the user clearly changes their mind
   ("actually add a living room", "make it 2 bathrooms", "no balcony

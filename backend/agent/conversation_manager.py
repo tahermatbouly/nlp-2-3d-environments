@@ -78,7 +78,9 @@ class ConversationManager:
         self.intents = config.get("intents", [])
         self._intents_by_id = {i["id"]: i for i in self.intents}
 
-        self.max_questions_per_turn = self.policy.get("max_questions_per_turn", 2)
+        # Always one question per turn: two questions in one prompt made users
+        # answer only one, and the other was asked again.
+        self.max_questions_per_turn = 1
         self.max_reprompts = self.policy.get("max_reprompts_per_slot", 2)
         self._optional_to_ask = set(self.policy.get("optional_slots_to_ask", []))
 
@@ -511,11 +513,14 @@ class ConversationManager:
 
         return room_id
 
-    def room_ids(self, req: dict, resolved: list[str]) -> list[str]:
+    def room_ids(self, req: dict, resolved: list[str], provisional: bool = False) -> list[str]:
         """Valid room ids for connection answers. Empty until the room
         set is final, so the LLM can't connect rooms that don't exist."""
 
-        if not self.rooms_known(req, resolved):
+        # provisional=True: rooms known so far even if the set is not final,
+        # so early answers ("door opens into the living room") are kept.
+        # reconcile() prunes answers about rooms that end up not existing.
+        if not provisional and not self.rooms_known(req, resolved):
             return []
 
         return [r["id"] for r in self.rooms(req)]
@@ -526,7 +531,9 @@ class ConversationManager:
             self.room_label(req, r["id"], lang) for r in self.rooms(req)
         )
 
-    def rooms_context(self, req: dict, resolved: list[str], lang: str) -> str:
+    def rooms_context(
+        self, req: dict, resolved: list[str], lang: str, provisional: bool = False
+    ) -> str:
         """KNOWN ROOMS block for the extraction prompt."""
 
         ids = self.room_ids(req, resolved)

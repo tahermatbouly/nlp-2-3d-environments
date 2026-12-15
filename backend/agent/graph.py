@@ -405,8 +405,8 @@ async def process_answer(state: AgentState) -> AgentState:
         current_slots=current_slots,
         intents=manager.intents,
         transcript=transcript,
-        rooms_context=manager.rooms_context(requirements, resolved, lang),
-        room_ids=manager.room_ids(requirements, resolved),
+        rooms_context=manager.rooms_context(requirements, resolved, lang, provisional=True),
+        room_ids=manager.room_ids(requirements, resolved, provisional=True),
         choice_ids=manager.room_choice_ids(requirements, resolved),
         current_values={
             sid: requirements[sid]
